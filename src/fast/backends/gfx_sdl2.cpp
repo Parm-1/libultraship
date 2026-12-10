@@ -169,8 +169,12 @@ void GfxWindowBackendSDL2::GetActiveWindowRefreshRate(uint32_t* refresh_rate) {
     int display_in_use = SDL_GetWindowDisplayIndex(mWnd);
 
     SDL_DisplayMode mode{};
-    SDL_GetCurrentDisplayMode(display_in_use, &mode);
-    *refresh_rate = mode.refresh_rate != 0 ? mode.refresh_rate : 60;
+    if (SDL_GetCurrentDisplayMode(display_in_use, &mode) < 0 || mode.refresh_rate <= 0) {
+        *refresh_rate = 60;
+        return;
+    }
+
+    *refresh_rate = mode.refresh_rate;
 }
 
 static uint64_t previous_time;
