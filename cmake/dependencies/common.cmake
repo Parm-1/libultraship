@@ -3,13 +3,23 @@ include(FetchContent)
 find_package(OpenGL QUIET)
 
 #=================== ImGui ===================
+
+set(imgui_switch_patch_file ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies/patches/imgui-switch-config.patch)
 set(imgui_fixes_and_config_patch_file ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies/patches/imgui-fixes-and-config.patch)
-set(imgui_apply_patch_command ${CMAKE_COMMAND} -Dpatch_file=${imgui_fixes_and_config_patch_file} -Dwith_reset=TRUE -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies/git-patch.cmake)
+
+set(imgui_patch_base_command ${CMAKE_COMMAND} -Dpatch_file=${imgui_fixes_and_config_patch_file} -Dwith_reset=TRUE -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies/git-patch.cmake)
+set(imgui_patch_switch_command ${CMAKE_COMMAND} -Dpatch_file=${imgui_switch_patch_file} -Dwith_reset=FALSE -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dependencies/git-patch.cmake)
+
+if (CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    set(imgui_apply_patch_command ${imgui_patch_base_command} COMMAND ${imgui_patch_switch_command})
+else()
+    set(imgui_apply_patch_command ${imgui_patch_base_command})
+endif()
 
 FetchContent_Declare(
     ImGui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.91.9b-docking
+    GIT_TAG 4806a1924ff6181180bf5e4b8b79ab4394118875
     PATCH_COMMAND ${imgui_apply_patch_command}
 )
 FetchContent_MakeAvailable(ImGui)
@@ -40,7 +50,7 @@ target_include_directories(ImGui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/
 
 # ========= Vulkan =============
 if (NOT CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_SYSTEM_NAME STREQUAL "Android"
-    AND NOT XBOX_UWP)
+    AND NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch" AND NOT XBOX_UWP)
     list(INSERT CMAKE_MODULE_PATH 0 "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
     if(WIN32 AND NOT DEFINED ENV{VULKAN_SDK} AND EXISTS "C:/VulkanSDK")
@@ -168,7 +178,12 @@ endif()
 
 #=================== STB ===================
 set(STB_DIR ${CMAKE_BINARY_DIR}/_deps/stb)
-file(DOWNLOAD "https://github.com/nothings/stb/raw/0bc88af4de5fb022db643c2d8e549a0927749354/stb_image.h" "${STB_DIR}/stb_image.h")
+file(DOWNLOAD
+    "https://raw.githubusercontent.com/nothings/stb/0bc88af4de5fb022db643c2d8e549a0927749354/stb_image.h"
+    "${STB_DIR}/stb_image.h"
+    EXPECTED_HASH SHA256=c54b15a689e6a1f32c75e2ec23afa442e3e0e37e894b73c1974d08679b20dd5c
+    TLS_VERIFY ON
+)
 file(WRITE "${STB_DIR}/stb_impl.c" "#define STB_IMAGE_IMPLEMENTATION\n#include \"stb_image.h\"")
 
 add_library(stb STATIC)
@@ -213,7 +228,7 @@ endif()
 FetchContent_Declare(
     ThreadPool
     GIT_REPOSITORY https://github.com/bshoshany/thread-pool.git
-    GIT_TAG v4.1.0
+    GIT_TAG 097aa718f25d44315cadb80b407144ad455ee4f9
 )
 FetchContent_MakeAvailable(ThreadPool)
 

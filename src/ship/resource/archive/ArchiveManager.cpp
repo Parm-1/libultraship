@@ -139,6 +139,9 @@ void ArchiveManager::ResetVirtualFileSystem() {
     // Store the original list of archives because we will clear it and re-add them.
     // The re-add will trigger the file virtual file system to get populated.
     auto archives = mArchives;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    ++mMappingRevision;
+#endif
     mArchives.clear();
     mGameVersions.clear();
     mHashes.clear();
@@ -154,6 +157,9 @@ bool ArchiveManager::WriteFile(std::shared_ptr<Archive> archive, const std::stri
                                const std::vector<uint8_t>& data) {
     if (archive) {
         if (archive->WriteFile(filePath, data)) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            ++mMappingRevision;
+#endif
             auto hash = CRC64(filePath.c_str());
             mHashes[hash] = filePath;
             mFileToArchive[hash] = archive;
@@ -275,6 +281,9 @@ std::shared_ptr<Archive> ArchiveManager::AddArchive(std::shared_ptr<Archive> arc
 
     SPDLOG_INFO("Adding Archive {} to Archive Manager", archive->GetPath());
 
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    ++mMappingRevision;
+#endif
     mArchives.push_back(archive);
     if (archive->HasGameVersion()) {
         mGameVersions.push_back(archive->GetGameVersion());

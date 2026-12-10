@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include "ship/resource/File.h"
 
 namespace Ship {
@@ -59,7 +61,7 @@ class IResource {
 
   private:
     std::shared_ptr<ResourceInitData> mInitData;
-    bool mIsDirty = false;
+    std::atomic<bool> mIsDirty = false;
 };
 
 /**

@@ -1,8 +1,17 @@
 #pragma once
 
+#include <array>
+#include <atomic>
+
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+#include <string_view>
+#if defined(__SWITCH__) && !defined(ENABLE_SCRIPTING)
+#include <span>
+#endif
+#endif
 #include <list>
 #include <vector>
 #include <mutex>
@@ -19,9 +28,19 @@
 #define BS_THREAD_POOL_ENABLE_PAUSE
 #include <BS_thread_pool.hpp>
 
+namespace Fast {
+struct TextureSplitCall;
+struct TextureSplitLeg;
+}
+
 namespace Ship {
 struct File;
 class Keystore;
+struct CcmReadyTextureDraw;
+#if defined(__SWITCH__) && defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(ENABLE_SCRIPTING)
+class CcmRawTexturePrefetch;
+class CcmBobombReadiness;
+#endif
 
 /**
  * @brief Specifies which resources to include or exclude when performing a bulk load/unload.
@@ -71,12 +90,39 @@ struct ResourceIdentifier {
     size_t mHash;
 };
 
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+struct ResourceIdentifierLookup {
+    std::string_view Path;
+    uintptr_t Owner;
+    Archive* Parent;
+};
+#endif
+
 /**
- * @brief std::hash specialization for ResourceIdentifier, used by unordered containers.
+ * @brief Hash function for ResourceIdentifier, used by unordered containers.
  */
 struct ResourceIdentifierHash {
     size_t operator()(const ResourceIdentifier& rcd) const;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    using is_transparent = void;
+    size_t operator()(const ResourceIdentifierLookup& lookup) const;
+#endif
 };
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+struct ResourceIdentifierEqual {
+    using is_transparent = void;
+    bool operator()(const ResourceIdentifier& lhs, const ResourceIdentifier& rhs) const {
+        return lhs == rhs;
+    }
+    bool operator()(const ResourceIdentifierLookup& lhs, const ResourceIdentifier& rhs) const {
+        return lhs.Owner == rhs.Owner && lhs.Parent == rhs.Parent.get() && lhs.Path == rhs.Path;
+    }
+    bool operator()(const ResourceIdentifier& lhs, const ResourceIdentifierLookup& rhs) const {
+        return (*this)(rhs, lhs);
+    }
+};
+#endif
 
 /**
  * @brief Central manager for loading, caching, and unloading game resources.
@@ -99,6 +145,22 @@ class ResourceManager : public Component {
     explicit ResourceManager(std::shared_ptr<ThreadPool> threadPool = nullptr,
                              std::shared_ptr<Keystore> keystore = nullptr);
     ~ResourceManager();
+
+#if defined(__SWITCH__) && defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(ENABLE_SCRIPTING)
+    struct RawPrefetchEntry {
+        std::string_view path;
+        size_t size;
+        uint32_t crc32;
+    };
+    void PrepareCcmTexturePrefetch(std::span<const RawPrefetchEntry> entries, bool retainDoors, bool prepareBobombs);
+    void StartCcmTexturePrefetch(const char* route);
+    bool BeginCcmTexturePrefetchDraw(bool doorVisit, uint32_t push);
+    void SetCcmDoorReadinessSlot(uint16_t slot);
+    void CloseCcmTextureReadiness(const char* reason);
+    void EndCcmTexturePrefetchDraw(bool complete);
+    void ExpireCcmTexturePrefetch(const char* reason);
+    void StopCcmTexturePrefetch();
+#endif
 
     /** @brief Returns the ArchiveManager that manages the mounted archives. */
     std::shared_ptr<ArchiveManager> GetArchiveManager();
@@ -130,6 +192,86 @@ class ResourceManager : public Component {
      */
     std::shared_ptr<IResource> LoadResource(const std::string& filePath, bool loadExact = false,
                                             std::shared_ptr<ResourceInitData> initData = nullptr);
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    std::shared_ptr<IResource> LoadFast3dExactTexture(const std::string& filePath, uint64_t* unmappedCount,
+                                                       Fast::TextureSplitLeg* leg = nullptr);
+    std::shared_ptr<IResource> LoadCcmTextureResource(const std::string& filePath, Fast::TextureSplitLeg* leg);
+
+    struct Fast3dMaterialOwners {
+        struct Counts {
+            uint64_t requests = 0;
+            uint64_t reused = 0;
+            uint64_t stock = 0;
+            uint64_t fallbacks = 0;
+            uint64_t publications = 0;
+            uint64_t audited = 0;
+        } counts;
+
+        bool audit = false;
+
+      private:
+        friend class ResourceManager;
+        struct Entry {
+            uint64_t hash = 0;
+            uint64_t resourceEpoch = 0;
+            const ArchiveManager* archive = nullptr;
+            uint64_t archiveRevision = 0;
+            bool alternate = false;
+            std::weak_ptr<IResource> resource;
+        };
+        std::array<Entry, 1024> entries{};
+    };
+
+    std::shared_ptr<IResource> LoadFast3dMaterialTexture(uint64_t hash, const char* name,
+                                                        uint64_t& unmappedCount, Fast3dMaterialOwners& owners,
+                                                        Fast::TextureSplitCall* split = nullptr);
+    std::shared_ptr<IResource> LoadFast3dMaterialLight(uint64_t hash, Fast3dMaterialOwners& owners);
+    struct Fast3dHashListOwners {
+        struct Counts {
+            uint64_t requests = 0;
+            uint64_t reused = 0;
+            uint64_t stockWarm = 0;
+            uint64_t fallbacks = 0;
+            uint64_t publications = 0;
+            uint64_t audited = 0;
+            uint64_t resolved = 0;
+            uint64_t resolvedAudited = 0;
+            uint64_t materialRequests = 0;
+            uint64_t emptyMaterialSkips = 0;
+        } counts;
+        bool audit = false;
+        bool resolveRequests = false;
+        bool auditResolvedRequests = false;
+
+      private:
+        friend class ResourceManager;
+        struct ResolvedState {
+            const ArchiveManager* archive = nullptr;
+            uint64_t revision = 0;
+            uint64_t epoch = 0;
+            bool alternate = false;
+        };
+        struct Entry {
+            uint64_t hash = 0;
+            uint64_t epoch = 0;
+            uintptr_t owner = 0;
+            Archive* parent = nullptr;
+            bool alternate = false;
+            std::string request;
+            std::weak_ptr<IResource> resource;
+            const ArchiveManager* resolvedArchive = nullptr;
+            uint64_t resolvedRevision = 0;
+        };
+        std::array<Entry, 1024> entries{};
+    };
+    std::shared_ptr<IResource> LoadFast3dHashList(uint64_t hash, Fast3dHashListOwners& owners);
+    // Hash owners hold generic resources. Give independent producers their own table.
+    using Fast3dHashOwners = Fast3dHashListOwners;
+    std::shared_ptr<IResource> LoadFast3dHash(uint64_t hash, Fast3dHashOwners& owners) {
+        return LoadFast3dHashList(hash, owners);
+    }
+#endif
 
     /**
      * @brief Loads a resource synchronously, cast to the concrete type T.
@@ -200,7 +342,9 @@ class ResourceManager : public Component {
      * @return Freshly loaded IResource, or nullptr on failure.
      */
     std::shared_ptr<IResource> LoadResourceProcess(const ResourceIdentifier& identifier, bool loadExact = false,
-                                                   std::shared_ptr<ResourceInitData> initData = nullptr);
+                                                   std::shared_ptr<ResourceInitData> initData = nullptr,
+                                                   Fast::TextureSplitLeg* leg = nullptr,
+                                                   const CcmReadyTextureDraw* readyDraw = nullptr);
 
     /**
      * @brief Schedules an asynchronous resource load and returns a future.
@@ -435,19 +579,87 @@ class ResourceManager : public Component {
     std::shared_ptr<IResource> GetCachedResource(std::variant<ResourceLoadError, std::shared_ptr<IResource>> cacheLine);
 
   private:
-    std::unordered_map<ResourceIdentifier, std::variant<ResourceLoadError, std::shared_ptr<IResource>>,
-                       ResourceIdentifierHash>
-        mResourceCache;
+    using CacheEntry = std::variant<ResourceLoadError, std::shared_ptr<IResource>>;
+
+    template <typename Key>
+    CacheEntry CheckCacheEntry(const Key& key);
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    CacheEntry CheckBorrowedCache(const ResourceIdentifierLookup& lookup, bool loadExact);
+    enum class ExactTextureOutcome { Other, Unmapped, Warm };
+    std::shared_ptr<IResource> LoadFast3dExactTexture(const std::string& filePath, uint64_t* unmappedCount,
+                                                     ExactTextureOutcome* outcome, Fast::TextureSplitLeg* leg);
+    using MaterialEntry = Fast3dMaterialOwners::Entry;
+    MaterialEntry& GetMaterialEntry(uint64_t hash, Fast3dMaterialOwners& owners);
+    MaterialEntry CurrentMaterialSelection(uint64_t hash) const;
+    bool MaterialSelectionIsCurrent(const MaterialEntry& selection) const;
+    std::shared_ptr<IResource> FindMaterialOwner(const MaterialEntry& entry,
+                                                 const MaterialEntry& current) const;
+    void FinishMaterialSelection(MaterialEntry& entry, MaterialEntry current,
+                                 const std::shared_ptr<IResource>& resource, bool warm, Fast3dMaterialOwners& owners);
+    std::shared_ptr<IResource> LoadHashedResource(uint64_t crc, bool loadExact,
+                                                  std::shared_ptr<ResourceInitData> initData,
+                                                  Fast3dHashListOwners* owners);
+    using ResolvedHashState = Fast3dHashListOwners::ResolvedState;
+    bool ResolvedHashStateIsCurrent(const ResolvedHashState& state) const;
+    std::shared_ptr<IResource> FindResolvedFast3dHashListOwner(uint64_t crc, const ResolvedHashState& state,
+                                                             Fast3dHashListOwners& owners);
+    std::shared_ptr<IResource> SelectFast3dHashListOwner(uint64_t crc, const ResourceIdentifierLookup& lookup,
+                                                       Fast3dHashListOwners& owners,
+                                                       const ResolvedHashState* resolved);
+    // Resource publications, removals and alternate-mode changes advance this
+    // generation under mMutex. Readers never access the map through the mirror.
+    void PublishResourceCacheGeneration();
+    std::atomic<uint64_t> mResourceCacheGeneration{1};
+    std::unordered_map<ResourceIdentifier, CacheEntry, ResourceIdentifierHash, ResourceIdentifierEqual> mResourceCache;
+#else
+    std::unordered_map<ResourceIdentifier, CacheEntry, ResourceIdentifierHash> mResourceCache;
+#endif
+    std::shared_ptr<IResource> LoadResourceSynchronous(const ResourceIdentifier& identifier, bool loadExact,
+                                                       std::shared_ptr<ResourceInitData> initData,
+                                                       Fast::TextureSplitLeg* leg);
     std::shared_ptr<ResourceLoader> mResourceLoader;
     std::shared_ptr<ArchiveManager> mArchiveManager;
     std::mutex mMutex;
-    bool mAltAssetsEnabled = false;
+    std::atomic<bool> mAltAssetsEnabled = false;
     // Private information for which owner and archive are default.
     uintptr_t mDefaultCacheOwner = 0;
     std::shared_ptr<Archive> mDefaultCacheArchive = nullptr;
     std::shared_ptr<ThreadPool> mThreadPool;
     std::shared_ptr<Keystore> mKeystore;
 
+    std::shared_future<std::shared_ptr<IResource>>
+    QueueResourceLoad(const ResourceIdentifier& identifier, bool loadExact, BS::priority_t priority,
+                      std::shared_ptr<ResourceInitData> initData, Fast::TextureSplitLeg* leg = nullptr,
+                      bool joinedDraw = false);
     std::shared_ptr<ThreadPool> GetThreadPool();
+#if defined(__SWITCH__) && defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(ENABLE_SCRIPTING)
+    // The game thread owns setup, dispatch and retirement. Resource load
+    // threads may consume during an eligible synchronous draw, and the
+    // published object stays allocated through shutdown.
+    std::unique_ptr<CcmRawTexturePrefetch> mRawPrefetch;
+    std::unique_ptr<CcmBobombReadiness> mCcmBobombReadiness;
+    std::atomic<CcmRawTexturePrefetch*> mActiveRawPrefetch{nullptr};
+    const ArchiveManager* mRawPrefetchArchiveManager = nullptr;
+    std::weak_ptr<Archive> mRawPrefetchArchive;
+    uint64_t mRawPrefetchRevision = 0;
+    std::string mRawPrefetchArchivePath;
+    bool mRawPrefetchTriggered = false;
+    bool mRawPrefetchFinished = false;
+    bool mCcmDoorRetentionEnabled = false;
+    bool mCcmDoorVisit = false;
+    bool mCcmDoorTailActive = false;
+    bool mCcmDoorTailDraw = false;
+    uint32_t mCcmDoorPush = 0;
+    uint16_t mCcmDoorSlot = 0;
+    unsigned mCcmDoorPairs = 0;
+    unsigned mCcmDoorRetained = 0;
+    unsigned mCcmDoorHits = 0;
+    unsigned mCcmDoorReported = 0;
+    bool CcmPrefetchMappingIsCurrent() const;
+    void RetireCcmTexturePrefetch(const char* reason, bool keepReadyDoors);
+    void CloseCcmDoorReadiness(const char* reason);
+    void ReportCcmDoorHits();
+#endif
 };
 } // namespace Ship

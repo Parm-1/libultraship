@@ -39,6 +39,11 @@ typedef struct {
             void* Window;  ///< SDL_Window*
             void* Context; ///< SDL_GLContext
         } Opengl;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        struct {
+            void* Window;  ///< SDL_Window* used for input only
+        } Deko3d;
+#endif
         struct {
             void* Window;           ///< SDL_Window*
             SDL_Renderer* Renderer; ///< SDL_Renderer* (for Metal layer)

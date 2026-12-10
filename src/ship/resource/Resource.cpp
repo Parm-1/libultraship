@@ -10,11 +10,11 @@ IResource::~IResource() {
 }
 
 bool IResource::IsDirty() {
-    return mIsDirty;
+    return mIsDirty.load(std::memory_order_acquire);
 }
 
 void IResource::Dirty() {
-    mIsDirty = true;
+    mIsDirty.store(true, std::memory_order_release);
 }
 
 std::shared_ptr<ResourceInitData> IResource::GetInitData() {

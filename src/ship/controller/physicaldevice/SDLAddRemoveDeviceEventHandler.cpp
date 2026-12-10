@@ -1,6 +1,9 @@
 #include "ship/controller/physicaldevice/SDLAddRemoveDeviceEventHandler.h"
 #include <SDL2/SDL.h>
 #include "ship/controller/controldeck/ControlDeck.h"
+#ifdef __SWITCH__
+#include <imgui_impl_sdl2.h>
+#endif
 
 namespace Ship {
 
@@ -24,6 +27,13 @@ void SDLAddRemoveDeviceEventHandler::UpdateElement() {
     SDL_PumpEvents();
     SDL_Event event;
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_CONTROLLERDEVICEADDED, SDL_CONTROLLERDEVICEADDED) > 0) {
+#ifdef __SWITCH__
+        // The window event pump leaves controller hotplug events for this
+        // handler. Let ImGui refresh its SDL gamepads as well.
+        if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendPlatformUserData) {
+            ImGui_ImplSDL2_ProcessEvent(&event);
+        }
+#endif
         // from https://wiki.libsdl.org/SDL2/SDL_ControllerDeviceEvent: which - the joystick device index for
         // the SDL_CONTROLLERDEVICEADDED event
         if (mControlDeck) {
@@ -32,6 +42,13 @@ void SDLAddRemoveDeviceEventHandler::UpdateElement() {
     }
 
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_CONTROLLERDEVICEREMOVED, SDL_CONTROLLERDEVICEREMOVED) > 0) {
+#ifdef __SWITCH__
+        // The window event pump leaves controller hotplug events for this
+        // handler. Let ImGui refresh its SDL gamepads as well.
+        if (ImGui::GetCurrentContext() && ImGui::GetIO().BackendPlatformUserData) {
+            ImGui_ImplSDL2_ProcessEvent(&event);
+        }
+#endif
         // from https://wiki.libsdl.org/SDL2/SDL_ControllerDeviceEvent: which - the [...] instance id for the
         // SDL_CONTROLLERDEVICEREMOVED [...] event
         if (mControlDeck) {

@@ -30,6 +30,7 @@ enum WindowBackend {
     FAST3D_SDL_METAL = 3,
     FAST3D_SDL_VULKAN = 4,
     FAST3D_UWP_DX11 = 5,
+    FAST3D_SDL_DEKO3D = 6,
 };
 
 /**
@@ -63,6 +64,9 @@ class Fast3dWindow : public Ship::Window {
     ~Fast3dWindow();
 
     void Close() override;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    void ShutdownNativeRenderer();
+#endif
     void RunGuiOnly() override;
     void StartFrame() override;
     void EndFrame() override;
@@ -108,8 +112,8 @@ class Fast3dWindow : public Ship::Window {
     uint16_t GetPixelDepth(float x, float y);
     void SetTextureFilter(FilteringMode filteringMode);
     void SetRendererUCode(UcodeHandlers ucode);
-    bool DrawAndRunGraphicsCommands(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtxReplacements,
-                                    const std::unordered_map<Gfx*, Gfx*>& dlReplacements);
+    bool DrawAndRunGraphicsCommands(Gfx* commands, const MatrixReplacements& mtxReplacements,
+                                    const DisplayListReplacements& dlReplacements);
 
     std::weak_ptr<Interpreter> GetInterpreterWeak() const;
 

@@ -7,8 +7,35 @@
 #include <stdbool.h>
 #include <assert.h>
 #include <stdio.h>
+#include "fast/current_phase_witness.h"
+#include "fast/ccm-texture-split.h"
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+#include "ship/resource/archive/Archive.h"
+#include <optional>
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+#include "fast/switch_trace.h"
+#endif
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(GBI_FLOATS) && defined(__aarch64__) && \
+    defined(__AARCH64EL__) && !defined(USE_GBI_TRACE)
+#define GHOSTSHIP_RENDER96_LAZY_VERTICES
+#include <bit>
+#include "fast/resource/type/Vertex.h"
+#endif
+
+#if defined(GHOSTSHIP_SWITCH_TRACE) || defined(GHOSTSHIP_RENDER96_LAZY_VERTICES)
+#include <algorithm>
+#include "fast/resource/type/DisplayList.h"
+#include "ship/resource/archive/Archive.h"
+#include "ship/utils/StrHash64.h"
+#endif
 
 #include <any>
+#include <array>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -29,9 +56,15 @@
 #include "fast/lus_gbi.h"
 #include "fast/backends/gfx_window_manager_api.h"
 #include "fast/backends/gfx_rendering_api.h"
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+#include "fast/backends/gfx_deko3d.h"
+#endif
 
 #include "ship/window/gui/Gui.h"
 #include "ship/resource/ResourceManager.h"
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+#include "ship/resource/Fast3dResourceLoadScope.h"
+#endif
 #include "ship/resource/archive/ArchiveManager.h"
 #include "ship/utils/Utils.h"
 #include "ship/config/ConsoleVariable.h"
@@ -113,6 +146,180 @@ static std::string GetPathWithoutFileName(char* filePath) {
 
 constexpr size_t MAX_TRI_BUFFER = 256;
 
+#if defined(GHOSTSHIP_SWITCH_TRACE) || defined(GHOSTSHIP_RENDER96_LAZY_VERTICES)
+static constexpr uint64_t kRender96ClosedLeaves[] = {
+#include "render96-closed-hashes.inc"
+};
+#endif
+
+#ifdef GHOSTSHIP_SWITCH_TRACE
+static constexpr uint32_t kRender96LeafSamplePeriod = 31;
+
+enum Render96LivenessFlag : uint64_t {
+    Render96UnexpectedCommand = 1,
+    Render96BadVertexGroup = 2,
+    Render96CountOverflow = 4,
+    Render96IncompleteLeaf = 8,
+};
+
+struct Render96LiveGroup {
+    size_t first = 0;
+    size_t count = 0;
+    bool dirtyBeforeLoad = false;
+    bool relocated = false;
+    uint64_t cachedPairs = 0;
+    uint64_t freshPairs = 0;
+    uint64_t stockTriangles = 0;
+    uint64_t readMask = 0;
+};
+
+struct Render96LiveLeaf {
+    uint64_t serial = 0;
+    size_t depth = 0;
+    uintptr_t first = 0;
+    uintptr_t next = 0;
+    uintptr_t last = 0;
+    uint64_t groups = 0;
+    Render96LiveGroup group;
+};
+
+static Render96LiveLeaf sRender96Live;
+static uint64_t sRender96NextSerial;
+
+static bool FlushRender96LiveGroup() {
+    auto& group = sRender96Live.group;
+    if (!group.count) {
+        return true;
+    }
+    if (group.cachedPairs > UINT16_MAX || group.freshPairs > UINT16_MAX || group.stockTriangles > UINT16_MAX) {
+        group = {};
+        return false;
+    }
+    const uint64_t metadata =
+        uint64_t(group.first) | (uint64_t(group.count) << 6) | (uint64_t(group.dirtyBeforeLoad) << 13) |
+        (uint64_t(group.relocated) << 14) | (UINT64_C(1) << 15) | (group.cachedPairs << 16) |
+        (group.freshPairs << 32) | (group.stockTriangles << 48);
+    SwitchTraceEvent("render96_live_group", sRender96Live.serial, metadata, group.readMask);
+    ++sRender96Live.groups;
+    group = {};
+    return true;
+}
+
+static void EndRender96LiveLeaf(uint64_t flags) {
+    if (!sRender96Live.serial) {
+        return;
+    }
+    if (!FlushRender96LiveGroup()) {
+        flags |= Render96CountOverflow;
+    }
+    SwitchTraceEvent("render96_live_exit", sRender96Live.serial, sRender96Live.groups, flags);
+    sRender96Live = {};
+}
+
+static void StartRender96LiveLeaf(uint64_t hash, const F3DGfx* first, size_t bytes, size_t queuedTriangles) {
+    if (!std::binary_search(std::begin(kRender96ClosedLeaves), std::end(kRender96ClosedLeaves), hash)) {
+        return;
+    }
+    if (sRender96Live.serial) {
+        EndRender96LiveLeaf(Render96UnexpectedCommand);
+    }
+    const auto address = reinterpret_cast<uintptr_t>(first);
+    const auto serial = ++sRender96NextSerial;
+    sRender96Live = {serial, g_exec_stack.cmd_stack.size(), address, address};
+    SwitchTraceEvent("render96_live_enter", hash, serial, queuedTriangles);
+    if (bytes < 3 * sizeof(F3DGfx) || bytes % sizeof(F3DGfx) || address > UINTPTR_MAX - bytes) {
+        EndRender96LiveLeaf(Render96UnexpectedCommand);
+        return;
+    }
+    sRender96Live.last = address + bytes - sizeof(F3DGfx);
+}
+
+static void CheckRender96LiveStep(const F3DGfx* cmd, int8_t opcode, bool debuggerActive) {
+    if (!sRender96Live.serial) {
+        return;
+    }
+    auto& live = sRender96Live;
+    const auto address = reinterpret_cast<uintptr_t>(cmd);
+    if (debuggerActive || ucode_handler_index != ucode_f3d || g_exec_stack.cmd_stack.size() != live.depth ||
+        address != live.next || address > live.last) {
+        EndRender96LiveLeaf(Render96UnexpectedCommand);
+        return;
+    }
+
+    if (address == live.first) {
+        if (opcode == OTR_G_MARKER && live.last - address >= 2 * sizeof(F3DGfx)) {
+            live.next += 2 * sizeof(F3DGfx);
+            return;
+        }
+    } else if (address == live.last) {
+        if (opcode == F3DEX_G_ENDDL && live.group.count) {
+            return;
+        }
+    } else if (opcode == OTR_G_VTX_OTR_HASH && live.last - address >= 2 * sizeof(F3DGfx)) {
+        live.next += 2 * sizeof(F3DGfx);
+        return;
+    } else if ((opcode == F3DEX_G_TRI1 || opcode == F3DEX_G_TRI2) && live.group.count) {
+        live.next += sizeof(F3DGfx);
+        return;
+    }
+    EndRender96LiveLeaf(Render96UnexpectedCommand);
+}
+
+static void StartRender96LiveGroup(size_t first, size_t count, bool dirtyBeforeLoad, bool relocated) {
+    if (!sRender96Live.serial) {
+        return;
+    }
+    static_assert(MAX_VERTICES == 64);
+    if (!count || first >= MAX_VERTICES || count > MAX_VERTICES - first) {
+        EndRender96LiveLeaf(Render96BadVertexGroup);
+        return;
+    }
+    if (!FlushRender96LiveGroup()) {
+        EndRender96LiveLeaf(Render96CountOverflow);
+        return;
+    }
+    sRender96Live.group = {first, count, dirtyBeforeLoad, relocated};
+}
+
+static uint64_t Render96LiveGroupMask() {
+    const auto& group = sRender96Live.group;
+    return (~UINT64_C(0) >> (MAX_VERTICES - group.count)) << group.first;
+}
+
+static void RecordRender96StockRead(uint8_t v1, uint8_t v2, uint8_t v3) {
+    if (!sRender96Live.serial) {
+        return;
+    }
+    if (v1 >= MAX_VERTICES || v2 >= MAX_VERTICES || v3 >= MAX_VERTICES) {
+        EndRender96LiveLeaf(Render96BadVertexGroup);
+        return;
+    }
+    const uint64_t mask = (UINT64_C(1) << v1) | (UINT64_C(1) << v2) | (UINT64_C(1) << v3);
+    if ((mask & Render96LiveGroupMask()) != mask) {
+        EndRender96LiveLeaf(Render96BadVertexGroup);
+        return;
+    }
+    sRender96Live.group.readMask |= mask;
+}
+
+static void RecordRender96PackedAdvance(const F3DGfx* next, size_t pairs, bool cacheHit) {
+    if (!sRender96Live.serial) {
+        return;
+    }
+    auto& live = sRender96Live;
+    if (reinterpret_cast<uintptr_t>(next) > live.last) {
+        EndRender96LiveLeaf(Render96UnexpectedCommand);
+        return;
+    }
+    live.next = reinterpret_cast<uintptr_t>(next);
+    if (cacheHit) {
+        live.group.cachedPairs += pairs;
+    } else {
+        live.group.freshPairs += pairs;
+    }
+}
+#endif
+
 Interpreter::Interpreter() {
     mRsp = new RSP();
     mRdp = new RDP();
@@ -128,23 +335,111 @@ Interpreter::~Interpreter() {
 }
 
 static std::weak_ptr<Interpreter> mInstance;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+#include "command-interpreter-borrow.inc"
+#endif
+
+static inline Interpreter* GetSynchronousCommandInterpreter() {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+    if (auto* interpreter = GetBorrowedCommandInterpreter()) {
+        return interpreter;
+    }
+#endif
+    return mInstance.lock().get();
+}
 // Cached for free-function callbacks that cannot capture context (plain function pointers).
 static std::shared_ptr<Ship::ResourceManager> sResourceManager;
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+// The command stack and its callbacks already share the serialized renderer.
+// Only Run lends this pointer to the active command handlers.
+static Ship::ResourceManager::Fast3dHashListOwners* sFast3dHashListOwners = nullptr;
+
+#if defined(GHOSTSHIP_RENDER96_LAZY_VERTICES) && !defined(GHOSTSHIP_SWITCH_TRACE)
+static Ship::ResourceManager::Fast3dHashOwners* sFast3dVertexHashOwners = nullptr;
+static Ship::ResourceManager::Fast3dHashOwners::Counts sVertexHashOwnerBucket;
+#endif
+
+template <Ship::ResourceManager::Fast3dHashOwners*& activeOwners>
+class HashOwnerFrame {
+  public:
+    HashOwnerFrame(bool enabled, bool audit, bool resolveRequests, bool auditResolvedRequests) {
+        activeOwners = nullptr;
+        if (enabled && sResourceManager) {
+            // Defer owner-table construction until an opted-in renderer runs.
+            static std::unique_ptr<Ship::ResourceManager::Fast3dHashListOwners> owners;
+            static std::weak_ptr<Ship::ResourceManager> manager;
+            if (!owners || manager.lock() != sResourceManager) {
+                owners = std::make_unique<Ship::ResourceManager::Fast3dHashListOwners>();
+                manager = sResourceManager;
+            }
+            owners->audit = audit;
+            owners->resolveRequests = resolveRequests;
+            owners->auditResolvedRequests = auditResolvedRequests;
+            owners->counts = {};
+            activeOwners = owners.get();
+        }
+    }
+
+    ~HashOwnerFrame() { activeOwners = previous; }
+
+  private:
+    Ship::ResourceManager::Fast3dHashOwners* const previous = activeOwners;
+};
+
+#ifndef GHOSTSHIP_SWITCH_TRACE
+static Ship::ResourceManager::Fast3dHashListOwners::Counts sHashListOwnerBucket;
+#include "render96-material-owner-scope.inc"
+#ifndef USE_GBI_TRACE
+static bool sShortStepEnabled;
+static uint64_t sShortStepDispatches;
+#endif
+#endif
+#endif
+
 // Set a cached pointer to the instance so we don't need to go through the window every time
 void GfxSetInstance(std::shared_ptr<Interpreter> gfx) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+    InvalidateCommandInterpreterBorrow();
+#endif
     mInstance = gfx;
 }
 
 // N64 prim_depth is 15-bit (0 near, 0x7FFF far).
 static constexpr float N64_PRIM_DEPTH_MAX = 32767.0f;
 
+#if defined(GHOSTSHIP_SWITCH_TRACE) && defined(GHOSTSHIP_RENDER96_LAZY_VERTICES)
+static void VerifyRender96PreparedBoundary(const Interpreter& gfx, bool leafEnd);
+#endif
+
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+static bool sMeasurePhaseFlush;
+static uint64_t sPhaseFlushTicks;
+static uint32_t sPhaseFlushCount;
+#endif
+
 void Interpreter::Flush() {
     if (mBufVboLen > 0) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        const uint64_t phaseStart = sMeasurePhaseFlush ? PhaseWitnessNow() : 0;
+#endif
+#if defined(GHOSTSHIP_SWITCH_TRACE) && defined(GHOSTSHIP_RENDER96_LAZY_VERTICES)
+        VerifyRender96PreparedBoundary(*this, false);
+#endif
         mRapi->SetCurrentPrimDepth((float)mRdp->prim_depth / N64_PRIM_DEPTH_MAX);
         LatchCombinerUniforms();
         mRapi->SetTransformUniforms(mTransform);
         mRapi->SetCustomUniforms(mCustomUniforms);
-        mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        if (!mDeferredVertices.empty()) {
+            static_cast<GfxRenderingAPIDeko3d*>(mRapi)->DrawTrianglesWithDeferred(
+                mBufVbo, mBufVboLen, mBufVboNumTris, mDeferredVertices);
+            mDeferredVertices.clear();
+        } else
+#endif
+        {
+            mRapi->DrawTriangles(mBufVbo, mBufVboLen, mBufVboNumTris);
+        }
         mFrameTiming.draws++;
         mFrameTiming.tris += mBufVboNumTris;
         mBufVboLen = 0;
@@ -152,6 +447,12 @@ void Interpreter::Flush() {
         // Palette slots are assigned per batch; the next batch starts empty
         memset(mBatchSlotForHistory, -1, sizeof(mBatchSlotForHistory));
         mBatchMtxCount = 0;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        if (sMeasurePhaseFlush) {
+            sPhaseFlushTicks += PhaseWitnessNow() - phaseStart;
+            ++sPhaseFlushCount;
+        }
+#endif
     }
 }
 
@@ -747,42 +1048,93 @@ void Interpreter::ShaderCacheClear() {
     mRapi->ClearShaderCache();
 }
 
-std::shared_ptr<Ship::IResource> Interpreter::AcquireDrawTexture(const char* name) {
+std::shared_ptr<Ship::IResource> Interpreter::AcquireDrawTexture(const char* name,
+                                                               [[maybe_unused]] uint64_t materialHash,
+                                                               [[maybe_unused]] TextureSplitCall* split) {
     auto rm = mResourceManager;
+
+    const auto loadRequested = [&] {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        if (split) {
+            return rm->LoadCcmTextureResource(name, &split->requested);
+        }
+#endif
+        return rm->LoadResource(name, /*loadExact=*/true);
+    };
 
     // Resolve vanilla vs HD by EXPLICIT path (loadExact) rather than the ResourceManager's
     // internal alt resolution. This means vanilla ("name") and HD ("alt/name") live under
     // distinct cache keys, so toggling alt assets at runtime needs no cache purge — which is
     // what previously forced UnloadResources("*") and crashed audio (raw pointers into freed
     // sequences/soundfonts). The "alt/" prefix matches what the ResourceManager uses itself.
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    if (Ship::Fast3dResourceLoadScope::Active() && !mAsyncTextureLoad && rm->IsAltAssetsEnabled()) {
+        const std::string_view baseName(name);
+        if (!baseName.starts_with(Ship::IResource::gAltAssetPrefix)) {
+            static const bool skipUnmapped = [] {
+                if (FILE* marker = fopen("./fast3d-skip-unmapped-alt.on", "r")) {
+                    fclose(marker);
+                    return true;
+                }
+                return false;
+            }();
+            uint64_t* unmappedCount = skipUnmapped ? &mFrameTiming.unmappedAltTextures : nullptr;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+            if (materialHash && unmappedCount && sMaterialTextureOwners && rm == sResourceManager) {
+                return rm->LoadFast3dMaterialTexture(materialHash, name, *unmappedCount, *sMaterialTextureOwners, split);
+            }
+#endif
+            std::string altName = Ship::IResource::gAltAssetPrefix;
+            altName.append(baseName);
+            if (auto hd = rm->LoadFast3dExactTexture(altName, unmappedCount, split ? &split->alternate : nullptr)) {
+                return hd;
+            }
+            return loadRequested();
+        }
+    }
+#endif
     const std::string nameStr = name;
     const bool alreadyAlt = nameStr.rfind(Ship::IResource::gAltAssetPrefix, 0) == 0;
 
     // Vanilla: load the exact base path, no HD.
     if (!rm->IsAltAssetsEnabled() || alreadyAlt) {
-        return rm->LoadResource(name, /*loadExact=*/true);
+        return loadRequested();
     }
 
     const std::string altName = Ship::IResource::gAltAssetPrefix + nameStr;
 
     // Synchronous (async loading off): try the HD path, fall back to vanilla when absent.
     if (!mAsyncTextureLoad) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        if (split) {
+            if (auto hd = rm->LoadCcmTextureResource(altName, &split->alternate)) {
+                return hd;
+            }
+            return loadRequested();
+        }
+#endif
         if (auto hd = rm->LoadResource(altName, /*loadExact=*/true)) {
             return hd;
         }
-        return rm->LoadResource(name, /*loadExact=*/true);
+        return loadRequested();
     }
 
+    if (split) {
+        split->async = true;
+    }
     // Already resolved on an earlier frame: keep using that result (HD if it exists, else
     // vanilla) unconditionally, so it never flickers back under budget pressure.
     if (mTexSwappedIn.count(name)) {
         auto& f = mTexFutures[name];
         if (f.valid() && f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             if (auto r = f.get()) {
+                if (split) {
+                    split->source = TextureSplitSource::AsyncAlternate;
+                }
                 return r;
             }
         }
-        return rm->LoadResource(name, /*loadExact=*/true);
+        return loadRequested();
     }
 
     // Async path: decode the HD ("alt/name") on the thread pool while vanilla renders.
@@ -796,18 +1148,21 @@ std::shared_ptr<Ship::IResource> Interpreter::AcquireDrawTexture(const char* nam
             // so a whole level's HD textures don't all upload the same frame. Over budget →
             // keep showing vanilla and try again next frame.
             if (mReplacementUploadBudget > 0 && mFrameReplacementUploads >= mReplacementUploadBudget) {
-                return rm->LoadResource(name, /*loadExact=*/true);
+                return loadRequested();
             }
             mFrameReplacementUploads++;
             mTexSwappedIn.insert(name);
+            if (split) {
+                split->source = TextureSplitSource::AsyncAlternate;
+            }
             return res;
         }
         // No HD for this texture — settle on vanilla and stop re-checking.
         mTexSwappedIn.insert(name);
-        return rm->LoadResource(name, /*loadExact=*/true);
+        return loadRequested();
     }
     // Still decoding — render the cheap vanilla version this frame.
-    return rm->LoadResource(name, /*loadExact=*/true);
+    return loadRequested();
 }
 
 bool Interpreter::TextureCacheLookup(int i, const TextureCacheKey& key) {
@@ -1832,37 +2187,80 @@ static void ScaleAlphaToCoverage(uint8_t* buf, size_t count, float targetCoverag
     }
 }
 
+static void DownsampleRgbaPixel(const uint8_t* p00, const uint8_t* p01, const uint8_t* p10,
+                                const uint8_t* p11, uint8_t* d) {
+    uint32_t aSum = (uint32_t)p00[3] + p01[3] + p10[3] + p11[3];
+    d[3] = (uint8_t)((aSum + 2) >> 2);
+    if (aSum == 0) {
+        // Fully transparent block: color is invisible, keep a plain average.
+        for (int c = 0; c < 3; c++) {
+            d[c] = (uint8_t)((p00[c] + p01[c] + p10[c] + p11[c] + 2) >> 2);
+        }
+    } else {
+        for (int c = 0; c < 3; c++) {
+            uint32_t w = (uint32_t)p00[c] * p00[3] + (uint32_t)p01[c] * p01[3] +
+                         (uint32_t)p10[c] * p10[3] + (uint32_t)p11[c] * p11[3];
+            d[c] = (uint8_t)((w + aSum / 2) / aSum);
+        }
+    }
+}
+
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(__aarch64__)
+static bool DownsampleEqualAlpha4(const uint8_t* top, const uint8_t* bottom, uint8_t* dst) {
+    const auto t0 = vreinterpretq_u32_u8(vld1q_u8(top));
+    const auto t1 = vreinterpretq_u32_u8(vld1q_u8(top + 16));
+    const auto b0 = vreinterpretq_u32_u8(vld1q_u8(bottom));
+    const auto b1 = vreinterpretq_u32_u8(vld1q_u8(bottom + 16));
+    const auto p00 = vuzp1q_u32(t0, t1);
+    const auto p01 = vuzp2q_u32(t0, t1);
+    const auto p10 = vuzp1q_u32(b0, b1);
+    const auto p11 = vuzp2q_u32(b0, b1);
+
+    // Each lane is one box. Its RGB weighting cancels when all four alpha bytes match.
+    const auto diff = vorrq_u32(veorq_u32(p00, p01), vorrq_u32(veorq_u32(p00, p10), veorq_u32(p00, p11)));
+    if (vmaxvq_u32(vshrq_n_u32(diff, 24)) != 0) {
+        return false;
+    }
+
+    const auto a = vreinterpretq_u8_u32(p00);
+    const auto b = vreinterpretq_u8_u32(p01);
+    const auto c = vreinterpretq_u8_u32(p10);
+    const auto d = vreinterpretq_u8_u32(p11);
+    const auto lo = vaddq_u16(vaddl_u8(vget_low_u8(a), vget_low_u8(b)), vaddl_u8(vget_low_u8(c), vget_low_u8(d)));
+    const auto hi = vaddq_u16(vaddl_high_u8(a, b), vaddl_high_u8(c, d));
+    vst1q_u8(dst, vcombine_u8(vrshrn_n_u16(lo, 2), vrshrn_n_u16(hi, 2)));
+    return true;
+}
+#endif
+
 // Box-filter downsample an RGBA32 image to half size (min 1px). RGB is weighted by
 // alpha so transparent texels don't bleed color into the edge; edges clamp on odd sizes.
 void Interpreter::BoxDownsampleRgba32(const uint8_t* src, uint32_t srcW, uint32_t srcH, uint8_t* dst) {
-    uint32_t dstW = std::max(1u, srcW >> 1);
-    uint32_t dstH = std::max(1u, srcH >> 1);
+    const uint32_t dstW = std::max(1u, srcW >> 1);
+    const uint32_t dstH = std::max(1u, srcH >> 1);
     for (uint32_t y = 0; y < dstH; y++) {
-        uint32_t sy0 = y * 2;
-        uint32_t sy1 = std::min(sy0 + 1, srcH - 1);
-        for (uint32_t x = 0; x < dstW; x++) {
-            uint32_t sx0 = x * 2;
-            uint32_t sx1 = std::min(sx0 + 1, srcW - 1);
-            const uint8_t* p00 = src + (sy0 * srcW + sx0) * 4;
-            const uint8_t* p01 = src + (sy0 * srcW + sx1) * 4;
-            const uint8_t* p10 = src + (sy1 * srcW + sx0) * 4;
-            const uint8_t* p11 = src + (sy1 * srcW + sx1) * 4;
-            uint8_t* d = dst + (y * dstW + x) * 4;
-
-            uint32_t aSum = (uint32_t)p00[3] + p01[3] + p10[3] + p11[3];
-            d[3] = (uint8_t)((aSum + 2) >> 2);
-            if (aSum == 0) {
-                // Fully transparent block: color is invisible, keep a plain average.
-                for (int c = 0; c < 3; c++) {
-                    d[c] = (uint8_t)((p00[c] + p01[c] + p10[c] + p11[c] + 2) >> 2);
-                }
-            } else {
-                for (int c = 0; c < 3; c++) {
-                    uint32_t w = (uint32_t)p00[c] * p00[3] + (uint32_t)p01[c] * p01[3] +
-                                 (uint32_t)p10[c] * p10[3] + (uint32_t)p11[c] * p11[3];
-                    d[c] = (uint8_t)((w + aSum / 2) / aSum);
-                }
+        const uint32_t sy0 = y * 2;
+        const uint32_t sy1 = std::min(sy0 + 1, srcH - 1);
+        const uint8_t* top = src + sy0 * srcW * 4;
+        const uint8_t* bottom = src + sy1 * srcW * 4;
+        uint8_t* out = dst + y * dstW * 4;
+        uint32_t x = 0;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(__aarch64__)
+        for (; x + 4 <= dstW; x += 4) {
+            if (DownsampleEqualAlpha4(top + x * 8, bottom + x * 8, out + x * 4)) {
+                continue;
             }
+            for (uint32_t pixel = x; pixel < x + 4; pixel++) {
+                const uint32_t offset = pixel * 8;
+                DownsampleRgbaPixel(top + offset, top + offset + 4, bottom + offset, bottom + offset + 4,
+                                    out + pixel * 4);
+            }
+        }
+#endif
+        for (; x < dstW; x++) {
+            const uint32_t offset = x * 8;
+            const uint32_t next = std::min(x * 2 + 1, srcW - 1) * 4;
+            DownsampleRgbaPixel(top + offset, top + next, bottom + offset, bottom + next, out + x * 4);
         }
     }
 }
@@ -1913,9 +2311,14 @@ void Interpreter::UploadBaseTexture(const uint8_t* rgba32Buf, uint32_t width, ui
     // preservation; fully opaque/transparent ones are left untouched.
     const size_t baseTexels = (size_t)width * height;
     size_t baseOpaque = 0;
-    for (size_t p = 0; p < baseTexels; p++) {
-        if (rgba32Buf[p * 4 + 3] >= 128) {
-            baseOpaque++;
+    {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        SwitchTraceSpan traceCoverage("tex_alpha_begin", "tex_alpha_end", width, height);
+#endif
+        for (size_t p = 0; p < baseTexels; p++) {
+            if (rgba32Buf[p * 4 + 3] >= 128) {
+                baseOpaque++;
+            }
         }
     }
     const bool preserveCoverage = baseOpaque > 0 && baseOpaque < baseTexels;
@@ -1931,8 +2334,16 @@ void Interpreter::UploadBaseTexture(const uint8_t* rgba32Buf, uint32_t width, ui
         uint32_t dstH = std::max(1u, srcH >> 1);
         std::vector<uint8_t>& dst = mMipScratch[level & 1];
         dst.resize((size_t)dstW * dstH * 4);
-        BoxDownsampleRgba32(srcBuf, srcW, srcH, dst.data());
+        {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            SwitchTraceSpan traceFilter("tex_filter_begin", "tex_filter_end", dstW, dstH);
+#endif
+            BoxDownsampleRgba32(srcBuf, srcW, srcH, dst.data());
+        }
         if (preserveCoverage) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            SwitchTraceSpan traceCoverage("tex_alpha_begin", "tex_alpha_end", dstW, dstH);
+#endif
             ScaleAlphaToCoverage(dst.data(), (size_t)dstW * dstH, baseCoverage);
         }
         if (mipDebug) {
@@ -2092,6 +2503,9 @@ void Interpreter::ImportTexture(int i, int tile, bool importReplacement) {
             }
         }
     } missTimer{ mSpikeStats, metadata };
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    SwitchTraceSpan traceMiss("tex_miss_begin", "tex_miss_end", mImportIsHd, importReplacement);
+#endif
 
     // Past the lookup on a miss means this replacement will upload now — count it
     // against this frame's budget so further first-time replacements are deferred.
@@ -2274,17 +2688,24 @@ void Interpreter::CalculateNormalDir(const F3DLight_t* light, float coeffs[3]) {
 void Interpreter::GfxSpMatrix(uint8_t parameters, const int32_t* addr) {
     float matrix[4][4];
 
-    if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
+    const MtxF* replacement = nullptr;
+    if (mCurMtxReplacements != nullptr) {
+        if (auto it = mCurMtxReplacements->find((Mtx*)addr); it != mCurMtxReplacements->end()) {
+            replacement = &it->second;
+        }
+    }
+
+    if (replacement != nullptr) {
 #ifndef GBI_FLOATS
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 4; j++) {
-                float v = it->second.mf[i][j];
+                float v = replacement->mf[i][j];
                 int as_int = (int)(v * 65536.0f);
                 matrix[i][j] = as_int * (1.0f / 65536.0f);
             }
         }
 #else
-        memcpy(matrix, it->second.mf, sizeof(matrix));
+        memcpy(matrix, replacement->mf, sizeof(matrix));
 #endif
     } else {
 #ifndef GBI_FLOATS
@@ -2373,6 +2794,558 @@ void Interpreter::AdjustWidthHeightForScale(uint32_t& width, uint32_t& height, u
     }
 }
 
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(GBI_FLOATS) && defined(__aarch64__) && defined(__AARCH64EL__)
+static_assert(sizeof(F3DVtx) == 24 && offsetof(F3DVtx_t, ob) == 0 && offsetof(F3DVtx_t, tc) == 14 &&
+              offsetof(F3DVtx_t, cn) == 18 && offsetof(F3DVtx_tn, n) == 18 && offsetof(F3DVtx_tn, a) == 21);
+static_assert(sizeof(LoadedVertex) == 32 && offsetof(LoadedVertex, x) == 0 && offsetof(LoadedVertex, w) == 12 &&
+              offsetof(LoadedVertex, u) == 16 && offsetof(LoadedVertex, v) == 20 &&
+              offsetof(LoadedVertex, color) == 24 && offsetof(LoadedVertex, normal) == 28 &&
+              offsetof(LoadedVertex, mtx_slot) == 31);
+
+template <bool Lit>
+static inline void StoreDecodedVertex(LoadedVertex& output, const F3DVtx& input, float32x2_t uv,
+                                      uint32_t shade, uint8_t matrixSlot) {
+    uint32x4_t position;
+    memcpy(&position, &input, sizeof(position));
+    position = vsetq_lane_u32(0x3f800000, position, 3); // w = 1; leave the three position bit patterns intact
+    memcpy(&output, &position, sizeof(position));
+    auto* bytes = reinterpret_cast<unsigned char*>(&output);
+    memcpy(bytes + offsetof(LoadedVertex, u), &uv, sizeof(uv));
+    if constexpr (Lit) {
+        output.color.a = static_cast<uint8_t>(shade >> 24);
+        const uint32_t normalAndSlot = (shade & 0x00ffffff) | (uint32_t(matrixSlot) << 24);
+        memcpy(bytes + offsetof(LoadedVertex, normal), &normalAndSlot, sizeof(normalAndSlot));
+    } else {
+        memcpy(&output.color, &shade, sizeof(shade));
+        output.mtx_slot = matrixSlot;
+    }
+}
+
+template <bool Lit>
+static void DecodeVertexPairs(LoadedVertex* output, const F3DVtx* input, size_t count,
+                              uint16_t scaleS, uint16_t scaleT, uint8_t matrixSlot) {
+    const uint64_t scalePair = uint64_t(scaleS) | (uint64_t(scaleT) << 32);
+    const int32x4_t scales = vcombine_s32(vcreate_s32(scalePair), vcreate_s32(scalePair));
+    for (size_t i = 0; i < count; i += 2) {
+        uint64_t attrib0, attrib1;
+        memcpy(&attrib0, reinterpret_cast<const unsigned char*>(&input[i]) + offsetof(F3DVtx_t, tc), sizeof(attrib0));
+        memcpy(&attrib1, reinterpret_cast<const unsigned char*>(&input[i + 1]) + offsetof(F3DVtx_t, tc), sizeof(attrib1));
+        const auto signedUV = vcreate_s16(uint32_t(attrib0) | (uint64_t(uint32_t(attrib1)) << 32));
+        const auto product = vmulq_s32(vmovl_s16(signedUV), scales);
+        const auto uv = vcvtq_f32_s32(vshrq_n_s32(product, 16));
+        StoreDecodedVertex<Lit>(output[i], input[i], vget_low_f32(uv), attrib0 >> 32, matrixSlot);
+        StoreDecodedVertex<Lit>(output[i + 1], input[i + 1], vget_high_f32(uv), attrib1 >> 32, matrixSlot);
+    }
+}
+
+#ifdef GHOSTSHIP_SWITCH_TRACE
+static uint64_t sTraceVertexDecodeEligible;
+static uint64_t sTraceVertexDecodeOptimized;
+static uint64_t sTraceVertexDecodeVerified;
+
+template <class Decode, class Scalar>
+[[gnu::noinline]] static void VerifyVertexDecode(LoadedVertex* destination, size_t count, Decode decode, Scalar scalar) {
+    // Seed retained RGB or normal bytes with the live pre-load values. Only
+    // the original writer changes the live records in this diagnostic mode.
+    LoadedVertex candidate[MAX_VERTICES + 4];
+    const size_t bytes = count * sizeof(LoadedVertex);
+    memcpy(candidate, destination, bytes);
+    decode(candidate);
+    scalar(0);
+    if (memcmp(candidate, destination, bytes) != 0) {
+        fputs("vertex-decode NEON disagrees with the scalar writer\n", stderr);
+        abort();
+    }
+    sTraceVertexDecodeVerified += count;
+}
+#endif
+#endif
+
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+static_assert(MAX_VERTICES == 64);
+static_assert(sizeof(Vtx) == sizeof(F3DVtx) && alignof(Vtx) == alignof(F3DVtx) &&
+              offsetof(Vtx_t, ob) == offsetof(F3DVtx_t, ob) &&
+              offsetof(Vtx_t, tc) == offsetof(F3DVtx_t, tc) &&
+              offsetof(Vtx_t, cn) == offsetof(F3DVtx_t, cn) &&
+              offsetof(Vtx_tn, n) == offsetof(F3DVtx_tn, n));
+
+// Pending masks are disjoint. A new load takes over its own slots, leaving the
+// previously borrowed source pinned for every surviving range.
+struct Render96BorrowedJournal {
+    struct Range {
+        const Vtx* source;
+        uint64_t pending;
+        size_t first;
+    };
+    std::array<Range, MAX_VERTICES> ranges;
+    size_t size = 0;
+
+    void Record(const Vtx* source, size_t first, uint64_t slots) {
+        for (size_t i = 0; i < size;) {
+            auto& range = ranges[i];
+            range.pending &= ~slots;
+            if (range.pending == 0) {
+                range = ranges[--size];
+            } else {
+                ++i;
+            }
+        }
+        // A nonempty incoming mask and disjoint surviving masks imply room.
+        assert(slots != 0 && size < ranges.size());
+        ranges[size++] = {source, slots, first};
+    }
+
+    template <class Emit>
+    void Publish(uint64_t requested, Emit emit) {
+        for (size_t i = 0; i < size;) {
+            auto& range = ranges[i];
+            uint64_t slots = range.pending & requested;
+            range.pending &= ~slots;
+            while (slots) {
+                const size_t first = std::countr_zero(slots);
+                const size_t count = std::countr_one(slots >> first);
+                emit(first, count, range.source + (first - range.first));
+                slots &= ~((~UINT64_C(0) >> (MAX_VERTICES - count)) << first);
+            }
+            if (range.pending == 0) {
+                range = ranges[--size];
+            } else {
+                ++i;
+            }
+        }
+    }
+
+    uint64_t PendingSlots() const {
+        uint64_t slots = 0;
+        for (size_t i = 0; i < size; ++i) {
+            if ((slots & ranges[i].pending) != 0) {
+                abort();
+            }
+            slots |= ranges[i].pending;
+        }
+        return slots;
+    }
+};
+
+struct Render96LazyLeaf {
+    std::shared_ptr<Ship::IResource> owner;
+    uintptr_t first = 0;
+    uintptr_t next = 0;
+    uintptr_t last = 0;
+    size_t depth = 0;
+    bool sawLoad = false;
+    std::shared_ptr<Vertex> sealedOwner;
+    Vertex::RenderPayload sealedPayload;
+    uint64_t sealedHash = 0;
+    size_t sealedEnd = 0;
+    uintptr_t borrowedCommand = 0;
+    bool usedSealedSource = false;
+    uint64_t hash = 0;
+    uintptr_t capacityBoundary = 0;
+    uintptr_t firstTriangle = 0;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+    size_t closedIndex = 0;
+#ifndef USE_GBI_TRACE
+    bool firstPairSetTexgenLighting = false;
+    bool replayedTexgenBody = false;
+#endif
+#endif
+
+    // At most one pending write per slot. Every pending record shares the
+    // decode parameters below; incompatible loads publish before proceeding.
+    uint64_t pending = 0;
+    uint16_t scaleS = 0;
+    uint16_t scaleT = 0;
+    uint8_t history = 0;
+    size_t groupFirst = 0;
+    size_t groupCount = 0;
+    size_t groupSourceIndex = 0;
+    bool pendingBorrowed = false;
+    std::array<F3DVtx, MAX_VERTICES> raw;
+    std::array<const Vtx*, MAX_VERTICES> borrowed;
+    Render96BorrowedJournal journal;
+    std::array<LoadedVertex, MAX_VERTICES> expected;
+};
+
+static Render96LazyLeaf sRender96Lazy;
+static bool sRender96LazyEnabled;
+static bool sRender96SealedEnabled;
+static bool sRender96PreparedInputs;
+static bool sRender96PreparedFirstBatches;
+static bool sRender96PreparedTails;
+static bool sRender96PreparedEnabled;
+static bool sRender96PreparedCapacity;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+static bool sRender96LazyVerify;
+static bool sRender96RangeEnabled;
+static bool sRender96PreparedVerify;
+static uint64_t sRender96PreparedAttempts;
+static uint64_t sRender96PreparedBuilds;
+static uint64_t sRender96PreparedHits;
+static uint64_t sRender96PreparedAudited;
+static uint64_t sRender96TailAttempts;
+static uint64_t sRender96TailHits;
+static uint64_t sRender96TailAudited;
+static uint64_t sRender96RangeLoads;
+static uint64_t sRender96RangePeak;
+static uint64_t sRender96RangePublished;
+static uint64_t sRender96SealedRecords;
+static uint64_t sRender96SealedHitPairs;
+static uint64_t sRender96SealedLeaves;
+static uint64_t sRender96LazyRecords;
+static uint64_t sRender96PublishedRecords;
+static uint64_t sRender96OverwrittenRecords;
+static uint64_t sRender96RawHitPairs;
+static uint64_t sRender96AuditedPairs;
+static uint64_t sRender96AuditedLeaves;
+#else
+static constexpr bool sRender96LazyVerify = false;
+static constexpr bool sRender96RangeEnabled = false;
+static uint64_t sRender96PreparedBucketHits;
+static uint64_t sRender96PreparedBucketLeases;
+static uint64_t sRender96FirstBatchBucketHits;
+static uint64_t sRender96TailBucketHits;
+static uint64_t sRender96TailBucketTriangles;
+#ifndef USE_GBI_TRACE
+static bool sRender96WholeEnabled;
+static bool sRender96WholeUnshaded;
+static bool sRender96WholeTexgenEnabled;
+struct Render96WholeBucket {
+    uint64_t leaves = 0;
+    uint64_t fullDraws = 0;
+    uint64_t tri2 = 0;
+    uint64_t loads = 0;
+    uint64_t builds = 0;
+};
+static Render96WholeBucket sRender96WholeBucket;
+static Render96WholeBucket sRender96UnshadedWholeBucket;
+static Render96WholeBucket sRender96TexgenWholeBucket;
+static uint64_t sRender96TexgenReturns;
+#endif
+static bool sRender96PreparedFilterLeaves;
+static bool HasRender96PreparedRecipes(uint64_t hash);
+#endif
+
+static bool HasRender96Flag(const char* name) {
+    if (FILE* flag = fopen(name, "r")) {
+        fclose(flag);
+        return true;
+    }
+    return false;
+}
+
+static uint64_t Render96SlotMask(size_t first, size_t count) {
+    return (~UINT64_C(0) >> (MAX_VERTICES - count)) << first;
+}
+
+static uint64_t Render96SlotBit(uint8_t index) {
+    return index < MAX_VERTICES ? UINT64_C(1) << index : 0;
+}
+
+static void DecodeRender96LitScalar(LoadedVertex& out, const F3DVtx& input,
+                                    uint16_t s, uint16_t t, uint8_t history) {
+    out.x = input.v.ob[0];
+    out.y = input.v.ob[1];
+    out.z = input.v.ob[2];
+    out.w = 1.0f;
+    out.u = static_cast<short>(input.v.tc[0] * s >> 16);
+    out.v = static_cast<short>(input.v.tc[1] * t >> 16);
+    out.color.a = input.v.cn[3];
+    memcpy(out.normal, input.n.n, sizeof(out.normal));
+    out.mtx_slot = history;
+}
+
+static void PublishRender96Slots(Interpreter& gfx, uint64_t requested = ~UINT64_C(0)) {
+    auto& leaf = sRender96Lazy;
+    uint64_t publish = leaf.pending & requested;
+    leaf.pending &= ~publish;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    sRender96PublishedRecords += std::popcount(publish);
+#endif
+    auto* loaded = gfx.mRsp->loaded_vertices;
+    const auto decode = [&](size_t first, size_t count, const F3DVtx* source) {
+        const size_t paired = count & ~size_t{1};
+        if (paired != 0) {
+            DecodeVertexPairs<true>(loaded + first, source, paired, leaf.scaleS, leaf.scaleT, leaf.history);
+        }
+        if (count != paired) {
+            DecodeRender96LitScalar(loaded[first + paired], source[paired], leaf.scaleS, leaf.scaleT, leaf.history);
+        }
+        if (sRender96LazyVerify && memcmp(loaded + first, leaf.expected.data() + first,
+                                          count * sizeof(LoadedVertex)) != 0) {
+            fputs("Render96 lazy vertex publish mismatch\n", stderr);
+            abort();
+        }
+    };
+    if (leaf.pendingBorrowed && sRender96RangeEnabled) {
+        if (publish != 0) {
+            leaf.journal.Publish(publish, [&](size_t first, size_t count, const Vtx* source) {
+                decode(first, count, reinterpret_cast<const F3DVtx*>(source));
+            });
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            sRender96RangePublished += std::popcount(publish);
+#endif
+            if (sRender96LazyVerify && leaf.journal.PendingSlots() != leaf.pending) {
+                fputs("Render96 borrowed ranges disagreed with the pending slots\n", stderr);
+                abort();
+            }
+        }
+        return;
+    }
+    while (publish) {
+        const size_t first = std::countr_zero(publish);
+        size_t count = std::countr_one(publish >> first);
+        const F3DVtx* source = leaf.raw.data() + first;
+        if (leaf.pendingBorrowed) {
+            const Vtx* start = leaf.borrowed[first];
+            size_t contiguous = 1;
+            while (contiguous < count && leaf.borrowed[first + contiguous] == start + contiguous) {
+                ++contiguous;
+            }
+            count = contiguous;
+            source = reinterpret_cast<const F3DVtx*>(start);
+        }
+
+        decode(first, count, source);
+        publish &= ~Render96SlotMask(first, count);
+    }
+}
+
+static void EndRender96SealedSource(Interpreter& gfx) {
+    auto& leaf = sRender96Lazy;
+    if (leaf.sealedPayload) {
+        PublishRender96Slots(gfx);
+        leaf.groupCount = 0;
+        leaf.pendingBorrowed = false;
+        leaf.borrowedCommand = 0;
+        leaf.sealedPayload.reset();
+        leaf.sealedOwner.reset();
+    }
+}
+
+static void FinishRender96LazyLeaf(Interpreter& gfx, [[maybe_unused]] bool complete = false) {
+    auto& leaf = sRender96Lazy;
+    if (leaf.first == 0) {
+        return;
+    }
+    PublishRender96Slots(gfx);
+    if (sRender96LazyVerify) {
+        if (memcmp(gfx.mRsp->loaded_vertices, leaf.expected.data(), sizeof(leaf.expected)) != 0) {
+            fputs("Render96 lazy vertex pool mismatch at leaf exit\n", stderr);
+            abort();
+        }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        sRender96AuditedLeaves += complete;
+#endif
+    }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    sRender96SealedLeaves += complete && leaf.usedSealedSource;
+#elif !defined(USE_GBI_TRACE)
+    if (complete && leaf.replayedTexgenBody) {
+        ++sRender96TexgenReturns;
+    }
+#endif
+    EndRender96SealedSource(gfx);
+    leaf.groupCount = 0;
+    leaf.first = 0;
+    leaf.owner.reset();
+}
+
+static void StartRender96LazyLeaf(Interpreter& gfx, uint64_t hash, F3DGfx* first, size_t bytes,
+                                  std::shared_ptr<Ship::IResource> owner) {
+    const auto address = reinterpret_cast<uintptr_t>(first);
+    if (bytes < 3 * sizeof(F3DGfx) || bytes % sizeof(F3DGfx) || address > UINTPTR_MAX - bytes) {
+        return;
+    }
+    const auto* closed = std::lower_bound(std::begin(kRender96ClosedLeaves), std::end(kRender96ClosedLeaves), hash);
+    if (closed == std::end(kRender96ClosedLeaves) || *closed != hash) {
+        return;
+    }
+    FinishRender96LazyLeaf(gfx);
+    auto& leaf = sRender96Lazy;
+    leaf.owner = std::move(owner);
+    leaf.first = leaf.next = address;
+    leaf.last = address + bytes - sizeof(F3DGfx);
+    leaf.depth = g_exec_stack.cmd_stack.size();
+    leaf.sawLoad = false;
+    leaf.usedSealedSource = false;
+    leaf.borrowedCommand = 0;
+    leaf.hash = hash;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+    leaf.closedIndex = closed - std::begin(kRender96ClosedLeaves);
+#ifndef USE_GBI_TRACE
+    leaf.firstPairSetTexgenLighting = false;
+    leaf.replayedTexgenBody = false;
+#endif
+#endif
+    leaf.capacityBoundary = 0;
+    leaf.firstTriangle = 0;
+    if (sRender96LazyVerify) {
+        memcpy(leaf.expected.data(), gfx.mRsp->loaded_vertices, sizeof(leaf.expected));
+    }
+}
+
+static void CheckRender96LazyStep(Interpreter& gfx, const F3DGfx* cmd, int8_t opcode, bool debuggerActive) {
+    auto& leaf = sRender96Lazy;
+    const auto address = reinterpret_cast<uintptr_t>(cmd);
+    if (!debuggerActive && ucode_handler_index == ucode_f3d && g_exec_stack.cmd_stack.size() == leaf.depth &&
+        address == leaf.next && address <= leaf.last) {
+        const bool expanded = (address == leaf.first && opcode == OTR_G_MARKER) ||
+                              (address != leaf.first && opcode == OTR_G_VTX_OTR_HASH);
+        if (expanded && leaf.last - address >= 2 * sizeof(F3DGfx)) {
+            leaf.next += 2 * sizeof(F3DGfx);
+            return;
+        }
+        if (leaf.sawLoad && address > leaf.first && address < leaf.last &&
+            (opcode == F3DEX_G_TRI1 || opcode == F3DEX_G_TRI2)) {
+            if ((sRender96PreparedFirstBatches || sRender96PreparedTails) && leaf.firstTriangle == 0) {
+                leaf.firstTriangle = address;
+            }
+            leaf.next += sizeof(F3DGfx);
+            return;
+        }
+        if (leaf.sawLoad && address == leaf.last && opcode == F3DEX_G_ENDDL) {
+            return;
+        }
+    }
+    FinishRender96LazyLeaf(gfx);
+}
+
+static bool Render96SlotRangeIsValid(size_t first, size_t count) {
+    return count != 0 && first < MAX_VERTICES && count <= MAX_VERTICES - first;
+}
+
+// The first hash in each leaf is resolved with the original alternate-aware
+// policy. Its typed resource and sealed bytes are then held for this call only.
+static const Vtx* BorrowRender96VertexLoad(Interpreter& gfx, uint64_t hash, uintptr_t wireOffset,
+                                          size_t first, size_t count, size_t& sourceIndex,
+                                          bool& lookedUp, std::shared_ptr<Ship::IResource>& resolved) {
+    constexpr size_t kWireVertexSize = 16;
+    auto& leaf = sRender96Lazy;
+    if (!Render96SlotRangeIsValid(first, count) || wireOffset % kWireVertexSize != 0) {
+        EndRender96SealedSource(gfx);
+        return nullptr;
+    }
+    sourceIndex = wireOffset / kWireVertexSize;
+    if (!leaf.sealedPayload && !leaf.sawLoad) {
+        lookedUp = true;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+        if (sFast3dVertexHashOwners) {
+            resolved = sResourceManager->LoadFast3dHash(hash, *sFast3dVertexHashOwners);
+        } else
+#endif
+        {
+            resolved = sResourceManager->LoadResource(hash);
+        }
+        if (auto* vertex = dynamic_cast<Vertex*>(resolved.get())) {
+            if (auto sealed = vertex->BorrowRenderVertices()) {
+                leaf.sealedPayload = std::move(sealed);
+                leaf.sealedOwner = std::static_pointer_cast<Vertex>(resolved);
+                leaf.sealedHash = hash;
+                leaf.sealedEnd = 0;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+                ++sRender96PreparedBucketLeases;
+#endif
+            }
+        }
+    }
+    if (!leaf.sealedPayload || leaf.sealedHash != hash || !leaf.sealedOwner->CanBorrowRenderVertices() ||
+        sourceIndex < leaf.sealedEnd || sourceIndex > leaf.sealedPayload->size() ||
+        count > leaf.sealedPayload->size() - sourceIndex) {
+        EndRender96SealedSource(gfx);
+        return nullptr;
+    }
+    leaf.sealedEnd = sourceIndex + count;
+    leaf.usedSealedSource = true;
+    return leaf.sealedPayload->data() + sourceIndex;
+}
+
+static bool DeferRender96VertexLoad(Interpreter& gfx, size_t first, size_t count, const F3DVtx* source,
+                                   const Vtx* borrowed = nullptr, size_t sourceIndex = 0) {
+    if (sRender96PreparedInputs) {
+        return false;
+    }
+    auto& leaf = sRender96Lazy;
+    if (!Render96SlotRangeIsValid(first, count)) {
+        FinishRender96LazyLeaf(gfx);
+        return false;
+    }
+    auto& rsp = *gfx.mRsp;
+    const auto input = reinterpret_cast<uintptr_t>(source);
+    const auto pool = reinterpret_cast<uintptr_t>(rsp.loaded_vertices);
+    const bool overlapsPool = input <= pool ? pool - input < count * sizeof(F3DVtx) :
+                                              input - pool < sizeof(rsp.loaded_vertices);
+    const auto scale = rsp.texture_scaling_factor;
+    if (!leaf.sawLoad || !(rsp.geometry_mode & G_LIGHTING) || rsp.lights_changed || !gfx.mMtxCurrentValid ||
+        gfx.mMtxHistoryCurrent >= Interpreter::MTX_HISTORY_SIZE ||
+        gfx.AdjXForAspectRatio(1.0f) != gfx.mMtxCurrentAspect || overlapsPool ||
+        input % alignof(F3DVtx) || input > UINTPTR_MAX - count * sizeof(F3DVtx) ||
+        (leaf.pending != 0 && (leaf.scaleS != scale.s || leaf.scaleT != scale.t ||
+                              leaf.history != gfx.mMtxHistoryCurrent))) {
+        return false;
+    }
+
+    if (leaf.pending != 0 && leaf.pendingBorrowed != (borrowed != nullptr)) {
+        PublishRender96Slots(gfx);
+    }
+    leaf.pendingBorrowed = borrowed != nullptr;
+    const uint64_t write = Render96SlotMask(first, count);
+    if (borrowed) {
+        if (sRender96RangeEnabled) {
+            leaf.journal.Record(borrowed, first, write);
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            ++sRender96RangeLoads;
+            sRender96RangePeak = std::max<uint64_t>(sRender96RangePeak, leaf.journal.size);
+#endif
+        } else {
+            for (size_t i = 0; i < count; ++i) {
+                leaf.borrowed[first + i] = borrowed + i;
+            }
+        }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        sRender96SealedRecords += count;
+#endif
+    } else {
+        // Relocated pointers have no immutable lease. Capture their bytes at
+        // the original VTX before any later command can change the backing.
+        memcpy(leaf.raw.data() + first, source, count * sizeof(F3DVtx));
+    }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    sRender96LazyRecords += count;
+    sRender96OverwrittenRecords += std::popcount(leaf.pending & write);
+#endif
+    leaf.pending |= write;
+    if (sRender96LazyVerify && borrowed && sRender96RangeEnabled && leaf.journal.PendingSlots() != leaf.pending) {
+        fputs("Render96 borrowed range enqueue disagreed with the pending slots\n", stderr);
+        abort();
+    }
+    leaf.scaleS = scale.s;
+    leaf.scaleT = scale.t;
+    leaf.history = gfx.mMtxHistoryCurrent;
+    leaf.groupFirst = first;
+    leaf.groupCount = count;
+    leaf.groupSourceIndex = sourceIndex;
+    if (sRender96LazyVerify) {
+        for (size_t i = 0; i < count; ++i) {
+            DecodeRender96LitScalar(leaf.expected[first + i], source[i], leaf.scaleS, leaf.scaleT, leaf.history);
+        }
+    }
+    return true;
+}
+
+static void PrepareRender96EagerLoad(Interpreter& gfx) {
+    PublishRender96Slots(gfx);
+    sRender96Lazy.groupCount = 0;
+}
+
+static void RecordRender96EagerLoad(Interpreter& gfx) {
+    sRender96Lazy.sawLoad = true;
+    if (sRender96LazyVerify) {
+        memcpy(sRender96Lazy.expected.data(), gfx.mRsp->loaded_vertices, sizeof(sRender96Lazy.expected));
+    }
+}
+#endif
+
 void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx* vertices) {
     // The position transform runs in the vertex shader: capture the current
     // model-view-projection (with the widescreen aspect scale folded in) in the
@@ -2384,58 +3357,125 @@ void Interpreter::GfxSpVertex(size_t n_vertices, size_t dest_index, const F3DVtx
         mMtxCurrentValid = true;
     }
 
-    for (size_t i = 0; i < n_vertices; i++, dest_index++) {
-        const F3DVtx_t* v = &vertices[i].v;
-        const F3DVtx_tn* vn = &vertices[i].n;
-        struct LoadedVertex* d = &mRsp->loaded_vertices[dest_index];
+    const auto writeScalar = [&](size_t first) {
+        for (size_t i = first; i < n_vertices; i++) {
+            const F3DVtx_t* v = &vertices[i].v;
+            const F3DVtx_tn* vn = &vertices[i].n;
+            LoadedVertex* d = &mRsp->loaded_vertices[dest_index + i];
 
-        if (v == nullptr) {
-            return;
-        }
-
-        d->x = v->ob[0];
-        d->y = v->ob[1];
-        d->z = v->ob[2];
-        d->w = 1.0f;
-        d->mtx_slot = mMtxHistoryCurrent;
-
-        short U = v->tc[0] * mRsp->texture_scaling_factor.s >> 16;
-        short V = v->tc[1] * mRsp->texture_scaling_factor.t >> 16;
-
-        if (mRsp->geometry_mode & G_LIGHTING) {
-            // Lighting and texgen now run in the vertex shader. The light/lookat
-            // direction coefficients are still computed here (they depend on the
-            // modelview matrix at vertex-load time) and are passed as uniforms.
-            if (mRsp->lights_changed) {
-                for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
-                    CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
-                }
-                CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
-                CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
-                mRsp->lights_changed = false;
+            if (v == nullptr) {
+                return;
             }
 
-            d->normal[0] = vn->n[0];
-            d->normal[1] = vn->n[1];
-            d->normal[2] = vn->n[2];
-        } else {
-            d->color.r = v->cn[0];
-            d->color.g = v->cn[1];
-            d->color.b = v->cn[2];
+            d->x = v->ob[0];
+            d->y = v->ob[1];
+            d->z = v->ob[2];
+            d->w = 1.0f;
+            d->mtx_slot = mMtxHistoryCurrent;
+
+            short U = v->tc[0] * mRsp->texture_scaling_factor.s >> 16;
+            short V = v->tc[1] * mRsp->texture_scaling_factor.t >> 16;
+
+            if (mRsp->geometry_mode & G_LIGHTING) {
+                // Lighting and texgen now run in the vertex shader. The light/lookat
+                // direction coefficients are still computed here (they depend on the
+                // modelview matrix at vertex-load time) and are passed as uniforms.
+                if (mRsp->lights_changed) {
+                    for (int i = 0; i < mRsp->current_num_lights - 1; i++) {
+                        CalculateNormalDir(&mRsp->current_lights[i].l, mRsp->current_lights_coeffs[i]);
+                    }
+                    CalculateNormalDir(&mRsp->lookat[0], mRsp->current_lookat_coeffs[0]);
+                    CalculateNormalDir(&mRsp->lookat[1], mRsp->current_lookat_coeffs[1]);
+                    mRsp->lights_changed = false;
+    #ifdef GHOSTSHIP_SWITCH_DEKO3D
+                    mDirectionalLightingValid = false;
+    #endif
+                }
+
+                d->normal[0] = vn->n[0];
+                d->normal[1] = vn->n[1];
+                d->normal[2] = vn->n[2];
+            } else {
+                d->color.r = v->cn[0];
+                d->color.g = v->cn[1];
+                d->color.b = v->cn[2];
+            }
+
+            d->u = U;
+            d->v = V;
+
+            // Clip rejection and backface culling are handled by the GPU now (it
+            // clips natively, and face culling is set per draw from the geometry
+            // mode), so no per-vertex clip flags are computed here.
+
+            // The fog factor is computed in the vertex shader (from clip-space z/w and
+            // the fog_mul/fog_offset uniforms); the alpha slot keeps the vertex alpha.
+            d->color.a = v->cn[3];
         }
+    };
 
-        d->u = U;
-        d->v = V;
-
-        // Clip rejection and backface culling are handled by the GPU now (it
-        // clips natively, and face culling is set per draw from the geometry
-        // mode), so no per-vertex clip flags are computed here.
-
-        // The fog factor is computed in the vertex shader (from clip-space z/w and
-        // the fog_mul/fog_offset uniforms); the alpha slot keeps the vertex alpha.
-        d->color.a = v->cn[3];
+    size_t firstScalar = 0;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(GBI_FLOATS) && defined(__aarch64__) && defined(__AARCH64EL__)
+    const bool lit = (mRsp->geometry_mode & G_LIGHTING) != 0;
+    constexpr size_t capacity = sizeof(mRsp->loaded_vertices) / sizeof(LoadedVertex);
+    if (n_vertices >= 2 && vertices && (!lit || !mRsp->lights_changed) &&
+        dest_index <= capacity && n_vertices <= capacity - dest_index) {
+        auto* destination = &mRsp->loaded_vertices[dest_index];
+        const auto inputAddress = reinterpret_cast<uintptr_t>(vertices);
+        const auto outputAddress = reinterpret_cast<uintptr_t>(destination);
+        // The paired reader looks at a second vertex ahead of the first store.
+        // If source and output can overlap, preserve the original store order.
+        const bool overlaps = inputAddress <= outputAddress
+                                  ? outputAddress - inputAddress < n_vertices * sizeof(F3DVtx)
+                                  : inputAddress - outputAddress < n_vertices * sizeof(LoadedVertex);
+        if (!overlaps) {
+            const size_t paired = n_vertices & ~size_t{ 1 };
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            sTraceVertexDecodeEligible += paired;
+            static const bool useNeon = [] {
+                if (FILE* flag = fopen("./vertex-decode-neon.on", "r")) {
+                    fclose(flag);
+                    return true;
+                }
+                return false;
+            }();
+            static const bool verifyNeon = [] {
+                if (FILE* flag = fopen("./vertex-decode-verify.on", "r")) {
+                    fclose(flag);
+                    return true;
+                }
+                return false;
+            }();
+#else
+            constexpr bool useNeon = true;
+#endif
+            const auto decode = [&](LoadedVertex* output) {
+                const auto scale = mRsp->texture_scaling_factor;
+                if (lit) {
+                    DecodeVertexPairs<true>(output, vertices, paired, scale.s, scale.t, mMtxHistoryCurrent);
+                } else {
+                    DecodeVertexPairs<false>(output, vertices, paired, scale.s, scale.t, mMtxHistoryCurrent);
+                }
+            };
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            if (verifyNeon) {
+                VerifyVertexDecode(destination, paired, decode, writeScalar);
+                return;
+            }
+#endif
+            if (useNeon) {
+                decode(destination);
+                firstScalar = paired;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+                sTraceVertexDecodeOptimized += paired;
+#endif
+            }
+        }
     }
+#endif
+    writeScalar(firstScalar);
 }
+
 
 void Interpreter::GfxSpModifyVertex(uint16_t vtx_idx, uint8_t where, uint32_t val) {
     SUPPORT_CHECK(where == G_MWO_POINT_ST);
@@ -2471,11 +3511,135 @@ static bool CombineModeUsesShade(uint64_t combine_mode, bool is2Cyc) {
     return false;
 }
 
+#if defined(GHOSTSHIP_SWITCH_TRACE) && defined(GHOSTSHIP_SWITCH_DEKO3D)
+static uint64_t sTraceTri2Commands;
+static uint64_t sTraceTriangleSetups;
+static uint64_t sTraceTriangleReuses;
+static uint64_t sTraceVertexContinuations;
+static uint64_t sTracePackedTri2Commands;
+static uint64_t sTracePackedTri2Runs;
+static uint64_t sTraceCachedTri2Commands;
+static uint64_t sTraceCachedTri2Runs;
+static uint64_t sTraceStoredTri2Runs;
+static uint64_t sTraceUntexturedPairs;
+static uint64_t sTraceCachedUntexturedPairs;
+static uint64_t sTraceTri2LookupRejects;
+static uint64_t sTraceTri2MatrixRejects;
+static uint64_t sTraceTri2VertexRejects;
+static uint64_t sTraceTri2CommandRejects;
+#endif
+
 void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx, bool is_rect) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    if (sRender96Live.serial) {
+        if (is_rect || !sRender96Live.group.count) {
+            EndRender96LiveLeaf(Render96UnexpectedCommand);
+        } else {
+            ++sRender96Live.group.stockTriangles;
+        }
+    }
+#endif
     struct LoadedVertex* v1 = &mRsp->loaded_vertices[vtx1_idx];
     struct LoadedVertex* v2 = &mRsp->loaded_vertices[vtx2_idx];
     struct LoadedVertex* v3 = &mRsp->loaded_vertices[vtx3_idx];
     struct LoadedVertex* v_arr[3] = { v1, v2, v3 };
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    auto& run = mAdjacentTriangles;
+    const bool eligibleCommand = !is_rect && run.active;
+    if (eligibleCommand && run.seeded) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        ++sTraceTriangleReuses;
+#endif
+        const uint64_t drawsBefore = mFrameTiming.draws;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        RecordRender96StockRead(vtx1_idx, vtx2_idx, vtx3_idx);
+#endif
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        if (sRender96Lazy.pending) {
+            PublishRender96Slots(*this, Render96SlotBit(vtx1_idx) | Render96SlotBit(vtx2_idx) |
+                                         Render96SlotBit(vtx3_idx));
+        }
+#endif
+        AppendTriangle(v_arr, run.packing, true);
+        run.seeded = drawsBefore == mFrameTiming.draws;
+        return;
+    }
+#endif
+
+#if defined(GHOSTSHIP_SWITCH_TRACE) && defined(GHOSTSHIP_SWITCH_DEKO3D)
+    ++sTraceTriangleSetups;
+#endif
+    const auto setup = PrepareTriangle(is_rect);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    run.seeded = false;
+#endif
+    if (!setup.shouldAppend) {
+        return;
+    }
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    const uint64_t drawsBefore = mFrameTiming.draws;
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    RecordRender96StockRead(vtx1_idx, vtx2_idx, vtx3_idx);
+#endif
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    if (sRender96Lazy.pending) {
+        PublishRender96Slots(*this, Render96SlotBit(vtx1_idx) | Render96SlotBit(vtx2_idx) |
+                                     Render96SlotBit(vtx3_idx));
+    }
+#endif
+    AppendTriangle(v_arr, setup.packing);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    if (eligibleCommand && setup.canReuse && drawsBefore == mFrameTiming.draws) {
+        run.packing = setup.packing;
+        run.seeded = true;
+#if defined(GHOSTSHIP_RENDER96_LAZY_VERTICES) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+        auto& leaf = sRender96Lazy;
+        if (sRender96WholeTexgenEnabled && leaf.first != 0 &&
+            leaf.firstTriangle == reinterpret_cast<uintptr_t>(g_exec_stack.currCmd())) {
+            // Only the live first stock pair can establish these lighting uniforms.
+            leaf.firstPairSetTexgenLighting = setup.standardTexgenLighting;
+        }
+#endif
+    }
+#endif
+}
+
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(__aarch64__)
+static uint8x16_t UniformChunkDifference(const float (&pending)[4], const float (&latched)[4]) {
+    uint8x16_t a, b;
+    static_assert(sizeof(a) == sizeof(pending));
+    memcpy(&a, pending, sizeof(a));
+    memcpy(&b, latched, sizeof(b));
+    return veorq_u8(a, b);
+}
+
+static bool UniformArraysDiffer(const float (&uv)[2][4], const float (&oldUv)[2][4],
+                                const float (&clamp)[2][4], const float (&oldClamp)[2][4],
+                                const float (&fog)[4], const float (&oldFog)[4],
+                                const float (&palette)[2][4], const float (&oldPalette)[2][4],
+                                const float (&lod)[4], const float (&oldLod)[4]) {
+    // Compare bytes, including sign bits and NaN payloads, without reading across array members.
+    uint8x16_t differences = UniformChunkDifference(uv[0], oldUv[0]);
+    differences = vorrq_u8(differences, UniformChunkDifference(uv[1], oldUv[1]));
+    differences = vorrq_u8(differences, UniformChunkDifference(clamp[0], oldClamp[0]));
+    differences = vorrq_u8(differences, UniformChunkDifference(clamp[1], oldClamp[1]));
+    differences = vorrq_u8(differences, UniformChunkDifference(fog, oldFog));
+    differences = vorrq_u8(differences, UniformChunkDifference(palette[0], oldPalette[0]));
+    differences = vorrq_u8(differences, UniformChunkDifference(palette[1], oldPalette[1]));
+    differences = vorrq_u8(differences, UniformChunkDifference(lod, oldLod));
+    return vmaxvq_u8(differences) != 0;
+}
+#endif
+
+Interpreter::TriangleSetup Interpreter::PrepareTriangle(bool is_rect) {
+    [[maybe_unused]] bool canReuse = !is_rect && !mTextureReplacementDebug;
+    const auto flushForSetup = [&] {
+        canReuse = false;
+        Flush();
+    };
 
     const uint32_t cull_both = get_attr(CULL_BOTH);
     const uint32_t cull_front = get_attr(CULL_FRONT);
@@ -2490,7 +3654,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     const uint32_t cull_type = mRsp->geometry_mode & cull_both;
     if (cull_type == cull_both) {
         // Why is this even an option?
-        return;
+        return {};
     } else if (cull_type == cull_front) {
         cull_keep_sign = 1;
     } else if (cull_type == cull_back) {
@@ -2502,7 +3666,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         cull_keep_sign = -cull_keep_sign;
     }
     if (cull_keep_sign != mRenderingState.cull_keep_sign) {
-        Flush();
+        flushForSetup();
         mRapi->SetCullMode(cull_keep_sign);
         mRenderingState.cull_keep_sign = cull_keep_sign;
     }
@@ -2515,26 +3679,27 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     bool depth_mask = (mRdp->other_mode_l & Z_UPD) == Z_UPD;
     uint8_t depth_test_and_mask = (depth_test ? 1 : 0) | (depth_mask ? 2 : 0);
     if (depth_test_and_mask != mRenderingState.depth_test_and_mask) {
-        Flush();
+        flushForSetup();
         mRapi->SetDepthTestAndMask(depth_test, depth_mask);
         mRenderingState.depth_test_and_mask = depth_test_and_mask;
     }
 
     bool zmode_decal = (mRdp->other_mode_l & ZMODE_DEC) == ZMODE_DEC;
     if (zmode_decal != mRenderingState.decal_mode) {
-        Flush();
+        flushForSetup();
         mRapi->SetZmodeDecal(zmode_decal);
         mRenderingState.decal_mode = zmode_decal;
     }
 
     if (mRdp->viewport_or_scissor_changed) {
+        canReuse = false;
         if (memcmp(&mRdp->viewport, &mRenderingState.viewport, sizeof(mRdp->viewport)) != 0) {
-            Flush();
+            flushForSetup();
             mRapi->SetViewport(mRdp->viewport.x, mRdp->viewport.y, mRdp->viewport.width, mRdp->viewport.height);
             mRenderingState.viewport = mRdp->viewport;
         }
         if (memcmp(&mRdp->scissor, &mRenderingState.scissor, sizeof(mRdp->scissor)) != 0) {
-            Flush();
+            flushForSetup();
             mRapi->SetScissor(mRdp->scissor.x, mRdp->scissor.y, mRdp->scissor.width, mRdp->scissor.height);
             mRenderingState.scissor = mRdp->scissor;
         }
@@ -2657,6 +3822,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     // The same index texture is reused across TLUT swaps. Mip chains, masked or
     // blended textures, and HD/raw replacements fall back to CPU decoding.
     // Reset per draw; the blended-texture path below raises it by replacement state.
+    canReuse &= mDebugTintState == 0;
     mDebugTintState = 0;
 
     bool palettized[2] = { false, false };
@@ -2688,21 +3854,21 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         cc_options |= i == 0 ? SHADER_OPT(TEXEL0_PALETTE) : SHADER_OPT(TEXEL1_PALETTE);
     }
 
-    ColorCombinerKey key;
-    key.combine_mode = mRdp->combine_mode;
-    key.options = cc_options;
+    const ColorCombinerKey key{ .combine_mode = mRdp->combine_mode, .options = cc_options };
 
     ColorCombiner* comb = LookupOrCreateColorCombiner(key);
 
     // Different combiners can share a shader program but map different RDP
     // registers into the uniform slots; never mix them in one batch.
     if (mPendingCombiner != comb) {
-        Flush();
+        flushForSetup();
         mPendingCombiner = comb;
     }
 
     uint32_t tm = 0;
-    uint32_t tex_width[2], tex_height[2], tex_width2[2], tex_height2[2];
+    // A shader layout can reserve a slot whose dimensions the combiner does not resolve.
+    // Zero dimensions select the existing neutral UV fallback for that slot.
+    uint32_t tex_width[2] = {}, tex_height[2] = {}, tex_width2[2] = {}, tex_height2[2] = {};
     uint32_t effective_tile[2];
 
     for (int i = 0; i < 2; i++) {
@@ -2738,7 +3904,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
                 mRdp->textures_changed[i] = true;
             }
             if (mRdp->textures_changed[i]) {
-                Flush();
+                flushForSetup();
                 // Only the base texture slot carries a mip chain; masks and
                 // replacements are always uploaded as single-level textures.
                 mCurrentMipExtraLevels = (i == 0) ? mipExtraLevels : 0;
@@ -2852,6 +4018,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             }
 
             if (mRenderingState.mTextures[i] == nullptr) {
+                canReuse = false;
                 continue;
             }
 
@@ -2863,7 +4030,7 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             }
             if (linear_filter != mRenderingState.mTextures[i]->second.linear_filter ||
                 cms != mRenderingState.mTextures[i]->second.cms || cmt != mRenderingState.mTextures[i]->second.cmt) {
-                Flush();
+                flushForSetup();
 
                 // Set the same sampler params on the blended texture. Needed for opengl.
                 if (mRdp->loaded_texture[i].blended) {
@@ -2882,34 +4049,36 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     // textures are immutable once uploaded (see AcquirePaletteTexture), so the
     // only flush needed is when the *binding* for queued triangles would change.
     if (palettized[0] || palettized[1]) {
+        canReuse = false;
         const uint32_t palTexture = AcquirePaletteTexture();
         if (palTexture != mBoundPaletteTexture) {
-            Flush();
+            flushForSetup();
             mBoundPaletteTexture = palTexture;
         }
         mRapi->SelectTexture(SHADER_PALETTE_TEXTURE, palTexture);
     }
 
-    struct ShaderProgram* prg = comb->prg[tm];
-    if (prg == NULL) {
-        comb->prg[tm] = prg =
+    auto& shaderVariant = comb->variants[tm];
+    if (shaderVariant.program == nullptr) {
+        canReuse = false;
+        shaderVariant.program =
             LookupOrCreateShaderProgram(comb->shader_id0, comb->shader_id1 | tm * SHADER_OPT(TEXEL0_CLAMP_S));
+        uint8_t numInputs;
+        mRapi->ShaderGetInfo(shaderVariant.program, &numInputs, shaderVariant.usedTextures);
     }
+    auto* prg = shaderVariant.program;
     if (prg != mRenderingState.mShaderProgram) {
-        Flush();
+        flushForSetup();
         mRapi->UnloadShader(mRenderingState.mShaderProgram);
         mRapi->LoadShader(prg);
         mRenderingState.mShaderProgram = prg;
     }
     if (use_alpha != mRenderingState.alpha_blend) {
-        Flush();
+        flushForSetup();
         mRapi->SetUseAlpha(use_alpha);
         mRenderingState.alpha_blend = use_alpha;
     }
-    uint8_t numInputs;
-    bool usedTextures[2];
-
-    mRapi->ShaderGetInfo(prg, &numInputs, usedTextures);
+    const auto& usedTextures = shaderVariant.usedTextures;
 
     // Highest LOD level the shader may address: the real chain depth in mip mode,
     // otherwise whatever gsSPTexture advertised (derivative-based LOD fraction).
@@ -2918,14 +4087,38 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
     // Latch lighting/texgen uniforms for the vertex shader. Light directions are
     // model-space coefficients computed at vertex-load time (CalculateNormalDir);
     // a change mid-batch flushes the queued triangles first.
-    if (cc_options & SHADER_OPT(LIGHTING)) {
-        LightingUniforms lu = {};
+    bool updateLighting = (cc_options & SHADER_OPT(LIGHTING)) != 0;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    const bool plainDirectional = (cc_options & (SHADER_OPT(POINT_LIGHTING) | SHADER_OPT(TEXGEN))) == 0;
+    // Point and texgen uniforms still refresh on full setup. A steady result
+    // can seed the adjacent run because no accepted command changes its inputs.
+    updateLighting = updateLighting && !(plainDirectional && mDirectionalLightingValid);
+#endif
+    if (updateLighting) {
+        LightingUniforms lu;
         int numLights = mRsp->current_num_lights - 1;
         if (numLights < 0) {
             numLights = 0;
         }
         if (numLights > GFX_MAX_GPU_LIGHTS) {
             numLights = GFX_MAX_GPU_LIGHTS;
+        }
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        constexpr size_t suffixStart = offsetof(LightingUniforms, ambient);
+        constexpr size_t suffixBytes = sizeof(LightingUniforms) - suffixStart;
+        static_assert(offsetof(LightingUniforms, lights) == 0 && suffixStart == sizeof(lu.lights));
+        static_assert(sizeof(LightingUniforms) == sizeof(lu.lights) + sizeof(lu.ambient) + sizeof(lu.lookat_x) +
+                      sizeof(lu.lookat_y) + sizeof(lu.texgen) + sizeof(lu.mv_rows) + sizeof(lu.mv_cols) +
+                      sizeof(lu.num_lights) + sizeof(lu.padding));
+        auto* bytes = reinterpret_cast<unsigned char*>(&lu);
+        const size_t activeBytes = numLights * sizeof(lu.lights[0]);
+        if (mLightingPrefixEnabled) {
+            memset(bytes, 0, activeBytes);
+            memset(bytes + suffixStart, 0, suffixBytes);
+        } else
+#endif
+        {
+            lu = {};
         }
         lu.num_lights = numLights;
 
@@ -3008,11 +4201,38 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             }
         }
 
-        if (memcmp(&lu, &mLatchedLighting, sizeof(LightingUniforms)) != 0) {
-            Flush();
-            mLatchedLighting = lu;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        if (mLightingPrefixEnabled) {
+            // Both values have zero inactive lights when they reach the
+            // backend. Only compare the initialized parts of this value.
+            auto* latchedBytes = reinterpret_cast<const unsigned char*>(&mLatchedLighting);
+            const bool changed = numLights != mLatchedLighting.num_lights ||
+                                 memcmp(bytes, latchedBytes, activeBytes) != 0 ||
+                                 memcmp(bytes + suffixStart, latchedBytes + suffixStart, suffixBytes) != 0;
+            if (changed || !mLightingPrefixSynchronized) {
+                memset(bytes + activeBytes, 0, suffixStart - activeBytes);
+                if (changed) {
+                    flushForSetup();
+                    mLatchedLighting = lu;
+                }
+                // Deko3D inherits the base setter, and this is the only
+                // producer of its pending lighting bytes. Once forwarded,
+                // equal lighting would leave its pending bytes/dirty flag alone.
+                mRapi->SetLightingUniforms(lu);
+                mLightingPrefixSynchronized = true;
+            }
+        } else
+#endif
+        {
+            if (memcmp(&lu, &mLatchedLighting, sizeof(LightingUniforms)) != 0) {
+                flushForSetup();
+                mLatchedLighting = lu;
+            }
+            mRapi->SetLightingUniforms(lu);
         }
-        mRapi->SetLightingUniforms(lu);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        mDirectionalLightingValid = plainDirectional;
+#endif
     }
 
     // Per-draw vertex-pipeline constants: the UV tile transform and clamp bounds
@@ -3108,12 +4328,17 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
             }
         }
 
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(__aarch64__)
+        if (UniformArraysDiffer(uvTransform, mUvTransform, texClamp, mTextureClamp, fogParams, mFogParams,
+                                paletteParams, mPaletteParams, lodParams, mLodParams)) {
+#else
         if (memcmp(uvTransform, mUvTransform, sizeof(uvTransform)) != 0 ||
             memcmp(texClamp, mTextureClamp, sizeof(texClamp)) != 0 ||
             memcmp(fogParams, mFogParams, sizeof(fogParams)) != 0 ||
             memcmp(paletteParams, mPaletteParams, sizeof(paletteParams)) != 0 ||
             memcmp(lodParams, mLodParams, sizeof(lodParams)) != 0) {
-            Flush();
+#endif
+            flushForSetup();
             memcpy(mUvTransform, uvTransform, sizeof(uvTransform));
             memcpy(mTextureClamp, texClamp, sizeof(texClamp));
             memcpy(mFogParams, fogParams, sizeof(fogParams));
@@ -3122,92 +4347,180 @@ void Interpreter::GfxSpTri1(uint8_t vtx1_idx, uint8_t vtx2_idx, uint8_t vtx3_idx
         }
     }
 
-    // Per-batch y inversion for the vertex shader (z convention is per-backend
-    // and lives in the shader templates).
-    struct GfxClipParameters clip_parameters = mRapi->GetClipParameters();
-    const float y_scale = clip_parameters.invertY ? -1.0f : 1.0f;
-    if (y_scale != mTransform.y_scale[0] && mBufVboNumTris > 0) {
-        Flush();
+    TriangleSetup setup{};
+    setup.packing = { { usedTextures[0], usedTextures[1] }, (cc_options & SHADER_OPT(LIGHTING)) != 0,
+                      comb->usedShade, use_alpha };
+    setup.shouldAppend = true;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    setup.canReuse = canReuse && usedTextures[0] == comb->usedTextures[0] && usedTextures[1] == comb->usedTextures[1];
+#if defined(GHOSTSHIP_RENDER96_LAZY_VERTICES) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+    constexpr auto texgenMask = SHADER_OPT(TEXGEN) | SHADER_OPT(TEXGEN_LINEAR) | SHADER_OPT(POINT_LIGHTING);
+    setup.standardTexgenLighting = updateLighting && (cc_options & texgenMask) == SHADER_OPT(TEXGEN);
+#endif
+#endif
+    return setup;
+}
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+template <bool Normals, bool Alpha, size_t Count = 3, bool Textured = true>
+static size_t PackShadedVertices(float* out, LoadedVertex* const vertices[Count], const uint8_t matrixSlots[Count]) {
+    constexpr size_t shade = Textured ? 7 : 5;
+    constexpr size_t stride = shade + 3 + Alpha;
+    for (size_t i = 0; i < Count; ++i) {
+        const auto& v = *vertices[i];
+        float* vertex = out + i * stride;
+        vertex[0] = v.x;
+        vertex[1] = v.y;
+        vertex[2] = v.z;
+        vertex[3] = v.w;
+        vertex[4] = (float)matrixSlots[i];
+        if constexpr (Textured) {
+            vertex[5] = v.u / 32.0f;
+            vertex[6] = v.v / 32.0f;
+        }
+        if constexpr (Normals) {
+            vertex[shade] = (float)v.normal[0];
+            vertex[shade + 1] = (float)v.normal[1];
+            vertex[shade + 2] = (float)v.normal[2];
+        } else {
+            vertex[shade] = v.color.r / 255.0f;
+            vertex[shade + 1] = v.color.g / 255.0f;
+            vertex[shade + 2] = v.color.b / 255.0f;
+        }
+        if constexpr (Alpha) {
+            vertex[shade + 3] = v.color.a / 255.0f;
+        }
     }
-    mTransform.y_scale[0] = y_scale;
+    return Count * stride;
+}
+
+static size_t PackSingleTextureShade(float* out, LoadedVertex* const vertices[3], const uint8_t matrixSlots[3],
+                                     const Interpreter::TrianglePacking& packing) {
+    if (packing.normalsInShade) {
+        return packing.useAlpha ? PackShadedVertices<true, true>(out, vertices, matrixSlots)
+                                : PackShadedVertices<true, false>(out, vertices, matrixSlots);
+    }
+    return packing.useAlpha ? PackShadedVertices<false, true>(out, vertices, matrixSlots)
+                            : PackShadedVertices<false, false>(out, vertices, matrixSlots);
+}
+#endif
+
+void Interpreter::AppendTriangle(LoadedVertex* const v_arr[3], const TrianglePacking& packing, bool clipLatched) {
+    // The adjacent triangle run admits only commands that keep its framebuffer.
+    if (!clipLatched) {
+        const float yScale = mRapi->GetClipParameters().invertY ? -1.0f : 1.0f;
+        if (yScale != mTransform.y_scale[0] && mBufVboNumTris > 0) {
+            Flush();
+        }
+        mTransform.y_scale[0] = yScale;
+    }
 
     // Map the triangle's matrix-history entries onto the per-draw palette,
     // flushing if the palette is full (the batch restarts with empty slots).
     uint8_t mtx_slots[3];
-    for (int attempt = 0; attempt < 2; attempt++) {
-        bool flushed = false;
-        for (int k = 0; k < 3; k++) {
-            const uint8_t h = v_arr[k]->mtx_slot;
-            int8_t slot = mBatchSlotForHistory[h];
-            if (slot < 0) {
-                if (mBatchMtxCount == GFX_MTX_PALETTE_SIZE) {
-                    Flush();
-                    flushed = true;
-                    break;
-                }
-                slot = (int8_t)mBatchMtxCount++;
-                mBatchSlotForHistory[h] = slot;
-                memcpy(mTransform.mtx_palette[slot], mMtxHistory[h], sizeof(mTransform.mtx_palette[slot]));
-            }
-            mtx_slots[k] = (uint8_t)slot;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // The clip-state flush above may have cleared the current palette.
+    int8_t sharedSlot = -1;
+    if (mAdjacentTriangles.enabled) {
+        const uint8_t history = v_arr[0]->mtx_slot;
+        if (v_arr[1]->mtx_slot == history && v_arr[2]->mtx_slot == history) {
+            sharedSlot = mBatchSlotForHistory[history];
         }
-        if (!flushed) {
-            break;
+    }
+    if (sharedSlot >= 0) {
+        const auto slot = static_cast<uint8_t>(sharedSlot);
+        mtx_slots[0] = slot;
+        mtx_slots[1] = slot;
+        mtx_slots[2] = slot;
+    } else
+#endif
+    {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            bool flushed = false;
+            for (int k = 0; k < 3; k++) {
+                const uint8_t h = v_arr[k]->mtx_slot;
+                int8_t slot = mBatchSlotForHistory[h];
+                if (slot < 0) {
+                    if (mBatchMtxCount == GFX_MTX_PALETTE_SIZE) {
+                        Flush();
+                        flushed = true;
+                        break;
+                    }
+                    slot = (int8_t)mBatchMtxCount++;
+                    mBatchSlotForHistory[h] = slot;
+                    memcpy(mTransform.mtx_palette[slot], mMtxHistory[h], sizeof(mTransform.mtx_palette[slot]));
+                }
+                mtx_slots[k] = (uint8_t)slot;
+            }
+            if (!flushed) {
+                break;
+            }
         }
     }
 
-    for (int i = 0; i < 3; i++) {
-        // Object-space position (or clip-space + identity matrix for rects);
-        // the vertex shader applies the palette matrix, y flip and z convention.
-        mBufVbo[mBufVboLen++] = v_arr[i]->x;
-        mBufVbo[mBufVboLen++] = v_arr[i]->y;
-        mBufVbo[mBufVboLen++] = v_arr[i]->z;
-        mBufVbo[mBufVboLen++] = v_arr[i]->w;
-        mBufVbo[mBufVboLen++] = (float)mtx_slots[i];
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // Both single-texture layouts emit the same raw input UV pair.
+    if (mAdjacentTriangles.enabled && (packing.usedTextures[0] != packing.usedTextures[1]) &&
+        (packing.usedShade || packing.normalsInShade)) {
+        const size_t start = mBufVboLen;
+        mBufVboLen = start + PackSingleTextureShade(mBufVbo + start, v_arr, mtx_slots, packing);
+    } else
+#endif
+    {
+        for (int i = 0; i < 3; i++) {
+            // Object-space position (or clip-space + identity matrix for rects);
+            // the vertex shader applies the palette matrix, y flip and z convention.
+            mBufVbo[mBufVboLen++] = v_arr[i]->x;
+            mBufVbo[mBufVboLen++] = v_arr[i]->y;
+            mBufVbo[mBufVboLen++] = v_arr[i]->z;
+            mBufVbo[mBufVboLen++] = v_arr[i]->w;
+            mBufVbo[mBufVboLen++] = (float)mtx_slots[i];
 
-        // Raw RSP texture coordinates: the tile shift/origin/bilerp/size pipeline
-        // runs in the vertex shader via the per-draw uv_transform uniforms, and
-        // the clamp bounds are uniforms too.
-        for (int t = 0; t < 2; t++) {
-            if (!usedTextures[t]) {
-                continue;
+            // Raw RSP texture coordinates: the tile shift/origin/bilerp/size pipeline
+            // runs in the vertex shader via the per-draw uv_transform uniforms, and
+            // the clamp bounds are uniforms too.
+            for (int t = 0; t < 2; t++) {
+                if (!packing.usedTextures[t]) {
+                    continue;
+                }
+                mBufVbo[mBufVboLen++] = v_arr[i]->u / 32.0f;
+                mBufVbo[mBufVboLen++] = v_arr[i]->v / 32.0f;
             }
-            mBufVbo[mBufVboLen++] = v_arr[i]->u / 32.0f;
-            mBufVbo[mBufVboLen++] = v_arr[i]->v / 32.0f;
+
+            // The fog factor is derived in the vertex shader (fog_params uniform);
+            // nothing fog-related is packed per vertex anymore.
+
+            // Grayscale color and all constant combiner inputs (prim, env, keys, K4/K5,
+            // prim LOD fraction) are per-draw uniforms latched in LatchCombinerUniforms.
+            // Shade is the only combiner source that still varies per vertex: it is
+            // either the vertex color, or — under G_LIGHTING — the raw vertex normal
+            // that the vertex shader turns into a lit color (and texgen UVs).
+            if (packing.usedShade || packing.normalsInShade) {
+                if (packing.normalsInShade) {
+                    mBufVbo[mBufVboLen++] = (float)v_arr[i]->normal[0];
+                    mBufVbo[mBufVboLen++] = (float)v_arr[i]->normal[1];
+                    mBufVbo[mBufVboLen++] = (float)v_arr[i]->normal[2];
+                } else {
+                    mBufVbo[mBufVboLen++] = v_arr[i]->color.r / 255.0f;
+                    mBufVbo[mBufVboLen++] = v_arr[i]->color.g / 255.0f;
+                    mBufVbo[mBufVboLen++] = v_arr[i]->color.b / 255.0f;
+                }
+                if (packing.useAlpha) {
+                    // Raw vertex alpha; the standard-fog "shade alpha = 1.0" override
+                    // is applied in the vertex shader based on the fog mode.
+                    mBufVbo[mBufVboLen++] = v_arr[i]->color.a / 255.0f;
+                }
+            }
+
+            // The world-space position for point lighting is derived in the vertex
+            // shader from the object-space position and the modelview columns.
         }
-
-        // The fog factor is derived in the vertex shader (fog_params uniform);
-        // nothing fog-related is packed per vertex anymore.
-
-        // Grayscale color and all constant combiner inputs (prim, env, keys, K4/K5,
-        // prim LOD fraction) are per-draw uniforms latched in LatchCombinerUniforms.
-        // Shade is the only combiner source that still varies per vertex: it is
-        // either the vertex color, or — under G_LIGHTING — the raw vertex normal
-        // that the vertex shader turns into a lit color (and texgen UVs).
-        const bool normals_in_shade = (cc_options & SHADER_OPT(LIGHTING)) != 0;
-        if (comb->usedShade || normals_in_shade) {
-            if (normals_in_shade) {
-                mBufVbo[mBufVboLen++] = (float)v_arr[i]->normal[0];
-                mBufVbo[mBufVboLen++] = (float)v_arr[i]->normal[1];
-                mBufVbo[mBufVboLen++] = (float)v_arr[i]->normal[2];
-            } else {
-                mBufVbo[mBufVboLen++] = v_arr[i]->color.r / 255.0f;
-                mBufVbo[mBufVboLen++] = v_arr[i]->color.g / 255.0f;
-                mBufVbo[mBufVboLen++] = v_arr[i]->color.b / 255.0f;
-            }
-            if (use_alpha) {
-                // Raw vertex alpha; the standard-fog "shade alpha = 1.0" override
-                // is applied in the vertex shader based on the fog mode.
-                mBufVbo[mBufVboLen++] = v_arr[i]->color.a / 255.0f;
-            }
-        }
-
-        // The world-space position for point lighting is derived in the vertex
-        // shader from the object-space position and the modelview columns.
     }
 
     if (++mBufVboNumTris == MAX_TRI_BUFFER) {
-        // if (++mBufVbo_num_tris == 1) {
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        sRender96PreparedCapacity = sRender96PreparedEnabled && sRender96Lazy.first != 0;
+#endif
         Flush();
     }
 }
@@ -3226,7 +4539,9 @@ void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
     if (!mFbActive) {
         // Adjust the y origin based on the y-inversion for the active framebuffer
         GfxClipParameters clipParameters = mRapi->GetClipParameters();
-        if (clipParameters.invertY) {
+        // The CRT's deko3d game texture stores the inverted clip geometry in
+        // vertically mirrored rows. Match those rows for viewport and scissor.
+        if (clipParameters.invertY && !(mCrtFilterActive && mRendersToFb)) {
             area->y -= area->height;
         } else {
             area->y = mNativeDimensions.height - area->y;
@@ -3237,7 +4552,8 @@ void Interpreter::AdjustVIewportOrScissor(XYWidthHeight* area) {
         area->x *= RATIO_X(mActiveFrameBuffer, mCurDimensions);
         area->y *= RATIO_Y(mActiveFrameBuffer, mCurDimensions);
 
-        if (!mRendersToFb || (mMsaaLevel > 1 && mCurDimensions.width == mGameWindowViewport.width &&
+        if (!mRendersToFb || (!mCrtFilterActive && mMsaaLevel > 1 &&
+                              mCurDimensions.width == mGameWindowViewport.width &&
                               mCurDimensions.height == mGameWindowViewport.height)) {
             area->x += mGameWindowViewport.x;
             area->y += mGfxCurrentWindowDimensions.height - (mGameWindowViewport.y + mGameWindowViewport.height);
@@ -3281,6 +4597,9 @@ void Interpreter::GfxSpMovememF3dex2(uint8_t index, uint8_t offset, const void* 
             if (lightidx >= 0 && lightidx <= MAX_LIGHTS) { // skip lookat
                 // NOTE: reads out of bounds if it is an ambient light
                 memcpy(mRsp->current_lights + lightidx, data, sizeof(F3DLight));
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+                mDirectionalLightingValid = false;
+#endif
             } else if (lightidx < 0) {
                 memcpy(mRsp->lookat + offset / 24, data, sizeof(F3DLight_t)); // TODO Light?
             }
@@ -3308,6 +4627,9 @@ void Interpreter::GfxSpMovememF3d(uint8_t index, uint8_t offset, const void* dat
         case F3DEX_G_MV_L7:
             // NOTE: reads out of bounds if it is an ambient light
             memcpy(mRsp->current_lights + (index - F3DEX_G_MV_L0) / 2, data, sizeof(F3DLight_t));
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            mDirectionalLightingValid = false;
+#endif
             break;
     }
 }
@@ -3317,6 +4639,9 @@ void Interpreter::GfxSpMovewordF3dex2(uint8_t index, uint16_t offset, uintptr_t 
         case G_MW_NUMLIGHT:
             mRsp->current_num_lights = data / 24 + 1; // add ambient light
             mRsp->lights_changed = true;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            mDirectionalLightingValid = false;
+#endif
             break;
         case G_MW_FOG:
             mRsp->fog_mul = (int16_t)(data >> 16);
@@ -3343,6 +4668,9 @@ void Interpreter::GfxSpMovewordF3d(uint8_t index, uint16_t offset, uintptr_t dat
             // The 31st bit is a flag that lights should be recalculated
             mRsp->current_num_lights = (data - 0x80000000U) / 32;
             mRsp->lights_changed = true;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            mDirectionalLightingValid = false;
+#endif
             break;
         case G_MW_FOG:
             mRsp->fog_mul = (int16_t)(data >> 16);
@@ -4294,7 +5622,7 @@ bool gfx_cull_dl_handler_f3dex2(F3DGfx** cmd) {
 }
 
 bool gfx_marker_handler_otr(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     (*cmd0)++;
     F3DGfx* cmd = (*cmd0);
     gfx->mMarkerOn = true;
@@ -4340,7 +5668,7 @@ bool gfx_mtx_handler_f3dex2(F3DGfx** cmd0) {
 }
 // Seems to be the same for all other non F3DEX2 microcodes...
 bool gfx_mtx_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
     uintptr_t mtxAddr = cmd->words.w1;
 
@@ -4459,7 +5787,7 @@ bool gfx_movemem_handler_f3d(F3DGfx** cmd0) {
 }
 
 bool gfx_movemem_handler_otr(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     const uint8_t index = C1(24, 8);
@@ -4473,7 +5801,17 @@ bool gfx_movemem_handler_otr(F3DGfx** cmd0) {
     if (ucode_handler_index == ucode_f3dex2) {
         gfx->GfxSpMovememF3dex2(index, offset, sResourceManager->GetResourceRawPointer(hash));
     } else {
-        auto light = (Fast::LightEntry*)sResourceManager->GetResourceRawPointer(hash);
+        Fast::LightEntry* light = nullptr;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        if (sMaterialLightOwners && ucode_handler_index == ucode_f3d && offset == 0 &&
+            ((index == F3DEX_G_MV_L0 && hasOffset == 1) || (index == F3DEX_G_MV_L1 && hasOffset == 0))) {
+            light = static_cast<Fast::LightEntry*>(sResourceManager->GetResourceRawPointer(
+                sResourceManager->LoadFast3dMaterialLight(hash, *sMaterialLightOwners)));
+        } else
+#endif
+        {
+            light = static_cast<Fast::LightEntry*>(sResourceManager->GetResourceRawPointer(hash));
+        }
         uintptr_t data = (uintptr_t)&light->Ambient;
         gfx->GfxSpMovememF3d(index, offset, (void*)(data + (hasOffset == 1 ? 0x8 : 0)));
     }
@@ -4941,7 +6279,7 @@ bool gfx_moveword_handler_f3dex2(F3DGfx** cmd0) {
 }
 
 bool gfx_moveword_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpMovewordF3d(C0(0, 8), C0(8, 16), cmd->words.w1);
@@ -4960,7 +6298,7 @@ bool gfx_texture_handler_f3dex2(F3DGfx** cmd0) {
 
 // Seems to be the same for all other non F3DEX2 microcodes...
 bool gfx_texture_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpTexture(C1(16, 16), C1(0, 16), C0(11, 3), C0(8, 3), C0(0, 8));
@@ -4996,7 +6334,7 @@ bool gfx_vtx_handler_f3d(F3DGfx** cmd0) {
 }
 
 bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     // Offset added to the start of the vertices
     const uintptr_t offset = (*cmd0)->words.w1;
     // This is a two-part display list command, so increment the instruction pointer so we can get the CRC64
@@ -5009,10 +6347,62 @@ bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
     if (offset > 0xFFFFF) {
         (*cmd0)--;
         F3DGfx* cmd = *cmd0;
-        gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (F3DVtx*)offset);
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        const bool dirty = sRender96Live.serial && gfx->mRsp->lights_changed;
+#endif
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        if (sRender96Lazy.sealedPayload) {
+            EndRender96SealedSource(*gfx);
+        }
+        const bool deferred = sRender96Lazy.first != 0 &&
+            DeferRender96VertexLoad(*gfx, C0(1, 7) - C0(12, 8), C0(12, 8), (const F3DVtx*)offset);
+        if (!deferred) {
+            if (sRender96Lazy.first) {
+                PrepareRender96EagerLoad(*gfx);
+            }
+#endif
+            gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), (F3DVtx*)offset);
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (sRender96Lazy.first) {
+                RecordRender96EagerLoad(*gfx);
+            }
+        }
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        StartRender96LiveGroup(C0(1, 7) - C0(12, 8), C0(12, 8), dirty, true);
+#endif
         (*cmd0)++;
     } else {
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        bool lookedUp = false;
+        std::shared_ptr<Ship::IResource> resolved;
+        if (sRender96Lazy.first && sRender96SealedEnabled) {
+            F3DGfx* cmd = *cmd0 - 1;
+            const size_t count = C0(12, 8);
+            const size_t first = C0(1, 7) - count;
+            size_t sourceIndex = 0;
+            if (const auto* borrowed =
+                    BorrowRender96VertexLoad(*gfx, hash, offset, first, count, sourceIndex, lookedUp, resolved)) {
+                const auto* source = reinterpret_cast<const F3DVtx*>(borrowed);
+                if (!DeferRender96VertexLoad(*gfx, first, count, source, borrowed, sourceIndex)) {
+                    PrepareRender96EagerLoad(*gfx);
+                    gfx->GfxSpVertex(count, first, source);
+                    RecordRender96EagerLoad(*gfx);
+                }
+                sRender96Lazy.borrowedCommand = reinterpret_cast<uintptr_t>(cmd);
+                // Leave w1 serialized. The next leaf call must resolve its own
+                // lease rather than inherit a pointer to immutable storage.
+                return false;
+            }
+        }
+        if (sRender96Lazy.first) {
+            PrepareRender96EagerLoad(*gfx);
+        }
+        F3DVtx* vtx = static_cast<F3DVtx*>(lookedUp ? sResourceManager->GetResourceRawPointer(std::move(resolved)) :
+                                                     sResourceManager->GetResourceRawPointer(hash));
+#else
         F3DVtx* vtx = (F3DVtx*)sResourceManager->GetResourceRawPointer(hash);
+#endif
 
         if (vtx != NULL) {
             constexpr size_t kN64VtxSize = 16;
@@ -5024,8 +6414,26 @@ bool gfx_vtx_hash_handler_custom(F3DGfx** cmd0) {
             // TODO: WTF??
             cmd->words.w1 = (uintptr_t)vtx;
 
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            const bool dirty = sRender96Live.serial && gfx->mRsp->lights_changed;
+#endif
             gfx->GfxSpVertex(C0(12, 8), C0(1, 7) - C0(12, 8), vtx);
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (sRender96Lazy.first) {
+                RecordRender96EagerLoad(*gfx);
+            }
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            StartRender96LiveGroup(C0(1, 7) - C0(12, 8), C0(12, 8), dirty, false);
+#endif
             (*cmd0)++;
+        } else {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            EndRender96LiveLeaf(Render96BadVertexGroup);
+#endif
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            FinishRender96LazyLeaf(*gfx);
+#endif
         }
     }
     return false;
@@ -5081,7 +6489,7 @@ bool gfx_modify_vtx_handler_f3dex2(F3DGfx** cmd0) {
 
 // F3D, F3DEX, and F3DEX2 do the same thing but F3DEX2 has its own opcode number
 bool gfx_dl_handler_common(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
     F3DGfx* subGFX = (F3DGfx*)gfx->SegAddr(cmd->words.w1);
 
@@ -5105,6 +6513,23 @@ bool gfx_dl_handler_common(F3DGfx** cmd0) {
     return false;
 }
 
+#ifdef GHOSTSHIP_SWITCH_TRACE
+static bool sObserveRender96ThisRun;
+
+static bool ObserveRender96ThisRun() {
+    static const bool enabled = [] {
+        if (FILE* flag = fopen("./render96-leaf-observe.on", "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    }();
+    // An odd period samples both original and interpolated render phases.
+    static uint32_t traceRun = 0;
+    return enabled && SwitchTraceEnabled() && (++traceRun % kRender96LeafSamplePeriod == 0);
+}
+#endif
+
 bool gfx_dl_otr_hash_handler_custom(F3DGfx** cmd0) {
     F3DGfx* cmd = *cmd0;
     if (C0(16, 1) == 0) {
@@ -5113,19 +6538,141 @@ bool gfx_dl_otr_hash_handler_custom(F3DGfx** cmd0) {
 
         uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (*cmd0)->words.w1;
 
-        F3DGfx* gfx = (F3DGfx*)sResourceManager->GetResourceRawPointer(hash);
+        F3DGfx* gfx;
+#if defined(GHOSTSHIP_SWITCH_TRACE) || defined(GHOSTSHIP_RENDER96_LAZY_VERTICES)
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        bool observedResource = false;
+        bool mappedArchiveOrigin = false;
+        bool inspectResource = sObserveRender96ThisRun;
+#else
+        bool inspectResource = false;
+#endif
+        uint64_t archivePathHash = 0;
+        size_t observedBytes = 0;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        std::shared_ptr<Ship::IResource> lazyOwner;
+        // Render96's internal leaves are direct hashed references. A miss
+        // leaves potential aliased assets on the stock path. The resolved
+        // resource still goes through all of the ownership and shape checks.
+        if (sRender96LazyEnabled) {
+#ifndef GHOSTSHIP_SWITCH_TRACE
+            if (sRender96PreparedFilterLeaves) {
+                // Other leaves keep normal relocated vertex loads. Archive and
+                // typed resource checks still apply to every selected leaf.
+                inspectResource |= HasRender96PreparedRecipes(hash);
+            } else
+#endif
+            {
+                inspectResource |= std::binary_search(std::begin(kRender96ClosedLeaves),
+                                                      std::end(kRender96ClosedLeaves), hash);
+            }
+        }
+#endif
+        if (inspectResource && ucode_handler_index == ucode_f3d) {
+            // Match GetResourceRawPointer(hash), including its load policy and the
+            // lifetime of the extra reference, before continuing the normal push.
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            auto resource = sFast3dHashListOwners ? sResourceManager->LoadFast3dHashList(hash, *sFast3dHashListOwners)
+                                                 : sResourceManager->LoadResource(hash);
+#else
+            auto resource = sResourceManager->LoadResource(hash);
+#endif
+            gfx = static_cast<F3DGfx*>(sResourceManager->GetResourceRawPointer(resource));
+            const auto* displayList = dynamic_cast<DisplayList*>(resource.get());
+            if (gfx && displayList) {
+                const auto init = resource->GetInitData();
+                if (init && init->Format == RESOURCE_FORMAT_BINARY && !init->Path.empty()) {
+                    auto archive = init->Parent;
+                    if (!archive) {
+                        // Default hash loads use the archive manager's effective
+                        // mapping, but legacy init data does not retain the archive.
+                        const auto manager = sResourceManager->GetArchiveManager();
+                        if (manager->HasFile(init->Path)) {
+                            archive = manager->GetArchiveFromFile(init->Path);
+#ifdef GHOSTSHIP_SWITCH_TRACE
+                            mappedArchiveOrigin = archive != nullptr;
+#endif
+                        }
+                    }
+                    if (archive) {
+                        const auto& archivePath = archive->GetPath();
+                        const size_t nameStart = archivePath.find_last_of("/\\");
+                        if (archivePath.compare(nameStart == std::string::npos ? 0 : nameStart + 1,
+                                                std::string::npos, "Render96-Models.o2r") == 0) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+                            observedResource = true;
+#endif
+                            archivePathHash = CRC64(init->Path.c_str());
+                            static_assert(sizeof(F3DGfx) == sizeof(Gfx));
+                            observedBytes = displayList->Instructions.size() * sizeof(Gfx);
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+                            if (sRender96LazyEnabled && displayList->UCode == ucode_f3d) {
+                                lazyOwner = std::move(resource);
+                            }
+#endif
+                        }
+                    }
+                }
+            }
+        } else
+#endif
+        {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            if (sFast3dHashListOwners && ucode_handler_index == ucode_f3d) {
+                auto resource = sResourceManager->LoadFast3dHashList(hash, *sFast3dHashListOwners);
+                gfx = static_cast<F3DGfx*>(sResourceManager->GetResourceRawPointer(resource));
+            } else
+#endif
+            {
+                gfx = (F3DGfx*)sResourceManager->GetResourceRawPointer(hash);
+            }
+        }
 
         if (gfx != 0) {
             g_exec_stack.call(cmd, gfx);
-            Interpreter* interp = mInstance.lock().get();
-            const char* dlPath =
-                sResourceManager->GetArchiveManager()->HashToCString(hash);
-            if (dlPath != nullptr) {
-                interp->ApplyMaterialShader(dlPath);
+            Interpreter* interp = GetSynchronousCommandInterpreter();
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+            auto* counts = ucode_handler_index == ucode_f3d && sFast3dHashListOwners &&
+                                             sFast3dHashListOwners->resolveRequests
+                                         ? &sFast3dHashListOwners->counts
+                                         : nullptr;
+            if (counts) {
+                ++counts->materialRequests;
             }
+            if (counts && interp->mMaterialShaders.empty()) {
+                ++counts->emptyMaterialSkips;
+            } else
+#endif
+            {
+                const char* dlPath = sResourceManager->GetArchiveManager()->HashToCString(hash);
+                if (dlPath != nullptr) {
+                    interp->ApplyMaterialShader(dlPath);
+                }
+            }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            if (observedResource && sObserveRender96ThisRun) {
+                const auto& rsp = *interp->mRsp;
+                const bool matrixValid = interp->mMtxCurrentValid;
+                // Bit 34 controls whether bits 40–47 contain a history index.
+                // Bit 48 identifies archive mapping inference for fixed mounts.
+                const uint64_t metadata =
+                    uint64_t(rsp.texture_scaling_factor.s) | (uint64_t(rsp.texture_scaling_factor.t) << 16) |
+                    (uint64_t((rsp.geometry_mode & G_LIGHTING) != 0) << 32) | (uint64_t(rsp.lights_changed) << 33) |
+                    (uint64_t(matrixValid) << 34) | (uint64_t(!interp->mShaderStack.empty()) << 35) |
+                    (uint64_t(interp->mBatchMtxCount) << 36) |
+                    (matrixValid ? uint64_t(interp->mMtxHistoryCurrent) << 40 : 0) | (uint64_t(mappedArchiveOrigin) << 48);
+                SwitchTraceEvent("render96_leaf_call", archivePathHash, interp->mBufVboNumTris, metadata);
+                StartRender96LiveLeaf(archivePathHash, gfx, observedBytes, interp->mBufVboNumTris);
+            }
+#endif
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (lazyOwner) {
+                StartRender96LazyLeaf(*interp, archivePathHash, gfx, observedBytes, std::move(lazyOwner));
+            }
+#endif
         }
     } else {
-        Interpreter* gfx = mInstance.lock().get();
+        Interpreter* gfx = GetSynchronousCommandInterpreter();
         assert(0 && "????");
         (*cmd0) = (F3DGfx*)gfx->SegAddr((*cmd0)->words.w1);
         return true;
@@ -5190,8 +6737,19 @@ bool gfx_branch_z_otr_handler_f3dex2(F3DGfx** cmd0) {
 
 // F3D, F3DEX, and F3DEX2 do the same thing but F3DEX2 has its own opcode number
 bool gfx_end_dl_handler_common(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    VerifyRender96PreparedBoundary(*gfx, true);
+#endif
+    FinishRender96LazyLeaf(*gfx, true);
+#endif
     gfx->mMarkerOn = false;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    if (sRender96Live.serial) {
+        EndRender96LiveLeaf(g_exec_stack.cmd_stack.size() == sRender96Live.depth ? 0 : Render96UnexpectedCommand);
+    }
+#endif
     // Close any material-shader scope opened for the DL that is returning
     gfx->PopMaterialShaderScopes();
     g_exec_stack.ret();
@@ -5262,22 +6820,23 @@ bool gfx_tri1_handler_f3dex(F3DGfx** cmd0) {
     return false;
 }
 
+static void SubmitF3dTriangle(Interpreter& gfx, F3DGfx* cmd) {
+    gfx.GfxSpTri1(C1(16, 8) / 10, C1(8, 8) / 10, C1(0, 8) / 10, false);
+}
+
 bool gfx_tri1_handler_f3d(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
-    F3DGfx* cmd = *cmd0;
-
-    gfx->GfxSpTri1(C1(16, 8) / 10, C1(8, 8) / 10, C1(0, 8) / 10, false);
-
+    SubmitF3dTriangle(*mInstance.lock(), *cmd0);
     return false;
 }
 
 // F3DEX, and F3DEX2 share a tri2 function, however F3DEX has a different quad function.
-bool gfx_tri2_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
-    F3DGfx* cmd = *cmd0;
+static void SubmitF3dexTriangles(Interpreter& gfx, F3DGfx* cmd) {
+    gfx.GfxSpTri1(C0(17, 7), C0(9, 7), C0(1, 7), false);
+    gfx.GfxSpTri1(C1(17, 7), C1(9, 7), C1(1, 7), false);
+}
 
-    gfx->GfxSpTri1(C0(17, 7), C0(9, 7), C0(1, 7), false);
-    gfx->GfxSpTri1(C1(17, 7), C1(9, 7), C1(1, 7), false);
+bool gfx_tri2_handler_f3dex(F3DGfx** cmd0) {
+    SubmitF3dexTriangles(*mInstance.lock(), *cmd0);
     return false;
 }
 
@@ -5328,7 +6887,7 @@ bool gfx_othermode_h_handler_f3dex2(F3DGfx** cmd0) {
 
 // Only on F3DEX and older
 bool gfx_set_geometry_mode_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpGeometryMode(0, (uint32_t)cmd->words.w1);
@@ -5337,7 +6896,7 @@ bool gfx_set_geometry_mode_handler_f3dex(F3DGfx** cmd0) {
 
 // Only on F3DEX and older
 bool gfx_clear_geometry_mode_handler_f3dex(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxSpGeometryMode((uint32_t)cmd->words.w1, 0);
@@ -5356,7 +6915,20 @@ bool gfx_othermode_h_handler_f3d(F3DGfx** cmd0) {
 bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
     Interpreter* gfx = mInstance.lock().get();
     F3DGfx* cmd = *cmd0;
-    uintptr_t i = (uintptr_t)gfx->SegAddr(cmd->words.w1);
+    const uintptr_t encoded = cmd->words.w1;
+#if defined(__SWITCH__)
+    // Real Switch texture pointers can be below the N64 segmented address
+    // ceiling. Validate the tag and segment index instead of the pointer range.
+    if (encoded == 0 || ((encoded & 1) != 0 && (encoded >> 24) >= MAX_SEGMENT_POINTERS)) {
+        return false;
+    }
+#endif
+    uintptr_t i = (uintptr_t)gfx->SegAddr(encoded);
+#if defined(__SWITCH__)
+    if (i < 0x10000 || ((encoded & 1) != 0 && i == encoded)) {
+        return false;
+    }
+#endif
 
     char* imgData = (char*)i;
     uint32_t texFlags = 0;
@@ -5401,7 +6973,7 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
                              reinterpret_cast<LPCSTR>(i), &module))) {
         return false;
     }
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
     if (rawTexMetdata.resource == nullptr && i <= 0x0FFFFFFF) {
         return false;
     }
@@ -5412,17 +6984,36 @@ bool gfx_set_timg_handler_rdp(F3DGfx** cmd0) {
     return false;
 }
 
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+#include "ccm-texture-split.inc"
+#endif
+
 bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
+    TextureSplitCall* split = nullptr;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    const uint64_t splitStart = sTextureSplitSlot ? PhaseWitnessNow() : 0;
+    std::optional<TextureSplitCall> splitCall;
+    if (sTextureSplitSlot) {
+        split = &splitCall.emplace();
+    }
+#endif
     uintptr_t addr = (*cmd0)->words.w1;
     (*cmd0)++;
     uint64_t hash = ((uint64_t)(*cmd0)->words.w0 << 32) + (uint64_t)(*cmd0)->words.w1;
 
+    Fast::TextureSplitTimer hashTimer(split ? &split->hash : nullptr);
     const char* fileName = sResourceManager->GetArchiveManager()->HashToCString(hash);
+    hashTimer.Stop();
     uint32_t texFlags = 0;
     RawTexMetadata rawTexMetadata = {};
 
     if (fileName == nullptr) {
         (*cmd0)++;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        if (split) {
+            RecordTextureSplit(*split, splitStart, hash, (unsigned)ucode_handler_index, nullptr, nullptr);
+        }
+#endif
         return false;
     }
 
@@ -5430,8 +7021,24 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
     // when async loading is enabled, decodes HD textures off-thread while vanilla renders. The GPU
     // texture cache keys on the (stable) ImageData pointer + fmt/siz/palette, so cached archive
     // textures don't collide; only CPU-animated textures mutate in place and skip this path.
-    std::shared_ptr<Fast::Texture> texture =
-        std::static_pointer_cast<Fast::Texture>(mInstance.lock().get()->AcquireDrawTexture(fileName));
+    uint64_t selectionHash = 0;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    if (sMaterialTextureOwners && ucode_handler_index == ucode_f3d) {
+        selectionHash = hash;
+    }
+#endif
+    std::shared_ptr<Fast::Texture> texture;
+    Fast::TextureSplitTimer acquireTimer(split ? &split->acquire : nullptr);
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+    if (auto* interpreter = GetBorrowedCommandInterpreter()) {
+        texture = std::static_pointer_cast<Fast::Texture>(interpreter->AcquireDrawTexture(fileName, selectionHash, split));
+    } else
+#endif
+    {
+        texture = std::static_pointer_cast<Fast::Texture>(
+            mInstance.lock().get()->AcquireDrawTexture(fileName, selectionHash, split));
+    }
+    acquireTimer.Stop();
     if (texture != nullptr) {
         texFlags = texture->Flags;
         rawTexMetadata.width = texture->Width;
@@ -5463,7 +7070,8 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
         uint32_t width = C0(0, 12) + 1;
 
         if (tex != NULL) {
-            Interpreter* gfx = mInstance.lock().get();
+            Interpreter* gfx = GetSynchronousCommandInterpreter();
+            Fast::TextureSplitTimer imageTimer(split ? &split->image : nullptr);
             gfx->GfxDpSetTextureImage(fmt, size, width, fileName, texFlags, rawTexMetadata, tex);
         }
     } else {
@@ -5471,6 +7079,11 @@ bool gfx_set_timg_otr_hash_handler_custom(F3DGfx** cmd0) {
     }
 
     (*cmd0)++;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    if (split) {
+        RecordTextureSplit(*split, splitStart, hash, (unsigned)ucode_handler_index, fileName, texture.get());
+    }
+#endif
     return false;
 }
 
@@ -5716,7 +7329,7 @@ bool gfx_set_grayscale_handler_custom(F3DGfx** cmd0) {
 }
 
 bool gfx_load_block_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxDpLoadBlock(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
@@ -5742,7 +7355,7 @@ bool gfx_load_block_wide_handler_rdp(F3DGfx** cmd0) {
 }
 
 bool gfx_load_tile_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxDpLoadTile(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
@@ -5750,7 +7363,7 @@ bool gfx_load_tile_handler_rdp(F3DGfx** cmd0) {
 }
 
 bool gfx_set_tile_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxDpSetTile(C0(21, 3), C0(19, 2), C0(9, 9), C0(0, 9), C1(24, 3), C1(20, 4), C1(18, 2), C1(14, 4), C1(10, 4),
@@ -5759,7 +7372,7 @@ bool gfx_set_tile_handler_rdp(F3DGfx** cmd0) {
 }
 
 bool gfx_set_tile_size_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxDpSetTileSize(C1(24, 3), C0(12, 12), C0(0, 12), C1(12, 12), C1(0, 12));
@@ -5945,7 +7558,7 @@ bool gfx_set_intensity_handler_custom(F3DGfx** cmd0) {
 }
 
 bool gfx_set_combine_handler_rdp(F3DGfx** cmd0) {
-    Interpreter* gfx = mInstance.lock().get();
+    Interpreter* gfx = GetSynchronousCommandInterpreter();
     F3DGfx* cmd = *cmd0;
 
     gfx->GfxDpSetCombineMode(
@@ -6127,6 +7740,21 @@ bool gfx_spnoop_command_handler_f3dex2(F3DGfx** cmd0) {
     return false;
 }
 
+template <GfxOpcodeHandlerFunc Handler>
+static bool gfx_otr_filepath_dispatch(F3DGfx** cmd) {
+    // OTR filepath handlers expect a native string pointer in w1.
+    const uintptr_t w1 = (uintptr_t)(*cmd)->words.w1;
+    if (w1 < 0x10000
+#if UINTPTR_MAX > 0xFFFFFFFFu
+        || w1 > 0x0000FFFFFFFFFFFFull
+#endif
+    ) {
+        ++g_exec_stack.currCmd();
+        return true;
+    }
+    return Handler(cmd);
+}
+
 class UcodeHandler {
   public:
     inline constexpr UcodeHandler(
@@ -6139,11 +7767,11 @@ class UcodeHandler {
         }
     }
 
-    inline bool contains(int8_t opcode) const {
+    constexpr bool contains(int8_t opcode) const {
         return mHandlers[static_cast<uint8_t>(opcode)].first != nullptr;
     }
 
-    inline std::pair<const char*, GfxOpcodeHandlerFunc> at(int8_t opcode) const {
+    constexpr std::pair<const char*, GfxOpcodeHandlerFunc> at(int8_t opcode) const {
         return mHandlers[static_cast<uint8_t>(opcode)];
     }
 
@@ -6194,14 +7822,14 @@ static constexpr UcodeHandler otrHandlers = {
     { OTR_G_RESETFB, { "G_RESETFB", gfx_reset_fb_handler_custom } },          // G_RESETFB (0x22)
     { OTR_G_SETTIMG_FB, { "G_SETTIMG_FB", gfx_set_timg_fb_handler_custom } }, // G_SETTIMG_FB (0x23)
     { OTR_G_VTX_OTR_FILEPATH,
-      { "G_VTX_OTR_FILEPATH", gfx_vtx_otr_filepath_handler_custom } }, // G_VTX_OTR_FILEPATH (0x24)
+      { "G_VTX_OTR_FILEPATH", gfx_otr_filepath_dispatch<gfx_vtx_otr_filepath_handler_custom> } },
     { OTR_G_SETTIMG_OTR_FILEPATH,
-      { "G_SETTIMG_OTR_FILEPATH", gfx_set_timg_otr_filepath_handler_custom } }, // G_SETTIMG_OTR_FILEPATH (0x25)
+      { "G_SETTIMG_OTR_FILEPATH", gfx_otr_filepath_dispatch<gfx_set_timg_otr_filepath_handler_custom> } },
     { OTR_G_TRI1_OTR, { "G_TRI1_OTR", gfx_tri1_otr_handler_f3dex2 } },          // G_TRI1_OTR (0x26)
-    { OTR_G_DL_OTR_FILEPATH, { "G_DL_OTR_FILEPATH", gfx_dl_otr_filepath_handler_custom } }, // G_DL_OTR_FILEPATH (0x27)
-    { OTR_G_PUSHCD, { "G_PUSHCD", gfx_pushcd_handler_custom } },                            // G_PUSHCD (0x28)
+    { OTR_G_DL_OTR_FILEPATH, { "G_DL_OTR_FILEPATH", gfx_otr_filepath_dispatch<gfx_dl_otr_filepath_handler_custom> } },
+    { OTR_G_PUSHCD, { "G_PUSHCD", gfx_otr_filepath_dispatch<gfx_pushcd_handler_custom> } },
     { OTR_G_MTX_OTR_FILEPATH,
-      { "G_MTX_OTR_FILEPATH", gfx_mtx_otr_filepath_handler_custom } },          // G_MTX_OTR_FILEPATH (0x29)
+      { "G_MTX_OTR_FILEPATH", gfx_otr_filepath_dispatch<gfx_mtx_otr_filepath_handler_custom> } },
     { OTR_G_DL_OTR_HASH, { "G_DL_OTR_HASH", gfx_dl_otr_hash_handler_custom } }, // G_DL_OTR_HASH (0x31)
     { OTR_G_VTX_OTR_HASH, { "G_VTX_OTR_HASH", gfx_vtx_hash_handler_custom } },  // G_VTX_OTR_HASH (0x32)
     { OTR_G_MARKER, { "G_MARKER", gfx_marker_handler_otr } },                   // G_MARKER (0X33)
@@ -6310,13 +7938,40 @@ static constexpr UcodeHandler s2dexHandlers = {
     { F3DEX2_G_ENDDL, { "G_ENDDL", gfx_end_dl_handler_common } },
 };
 
-static constexpr std::array ucode_handlers = {
-    &f3dHandlers,    // ucode_f3db
-    &f3dHandlers,    // ucode_f3d
-    &f3dexHandlers,  // ucode_f3dex
-    &f3dexHandlers,  // ucode_f3dexb
-    &f3dex2Handlers, // ucode_f3dex2
-    &s2dexHandlers,  // ucode_s2dex
+struct UcodeDispatch {
+    const UcodeHandler* names;
+    std::array<GfxOpcodeHandlerFunc, 256> handlers;
+};
+
+static constexpr UcodeDispatch BuildOpcodeDispatch(const UcodeHandler* ucode) {
+    UcodeDispatch dispatch{ ucode, {} };
+    for (size_t i = 0; i < dispatch.handlers.size(); ++i) {
+        const auto opcode = static_cast<int8_t>(i);
+        // Match the interpreter's OTR, RDP, then microcode precedence.
+        if (otrHandlers.contains(opcode)) {
+            dispatch.handlers[i] = otrHandlers.at(opcode).second;
+        } else if (rdpHandlers.contains(opcode)) {
+            dispatch.handlers[i] = rdpHandlers.at(opcode).second;
+        } else if (ucode != nullptr) {
+            dispatch.handlers[i] = ucode->at(opcode).second;
+        }
+    }
+    return dispatch;
+}
+
+static constexpr auto f3dDispatch = BuildOpcodeDispatch(&f3dHandlers);
+static constexpr auto f3dexDispatch = BuildOpcodeDispatch(&f3dexHandlers);
+static constexpr auto f3dex2Dispatch = BuildOpcodeDispatch(&f3dex2Handlers);
+static constexpr auto s2dexDispatch = BuildOpcodeDispatch(&s2dexHandlers);
+static constexpr auto invalidUcodeDispatch = BuildOpcodeDispatch(nullptr);
+
+static constexpr std::array ucode_dispatch = {
+    &f3dDispatch,    // ucode_f3db
+    &f3dDispatch,    // ucode_f3d
+    &f3dexDispatch,  // ucode_f3dex
+    &f3dexDispatch,  // ucode_f3dexb
+    &f3dex2Dispatch, // ucode_f3dex2
+    &s2dexDispatch,  // ucode_s2dex
 };
 
 const char* GfxGetOpcodeName(int8_t opcode) {
@@ -6328,9 +7983,10 @@ const char* GfxGetOpcodeName(int8_t opcode) {
         return rdpHandlers.at(opcode).first;
     }
 
-    if (ucode_handler_index < ucode_handlers.size()) {
-        if (ucode_handlers[ucode_handler_index]->contains(opcode)) {
-            return ucode_handlers[ucode_handler_index]->at(opcode).first;
+    if (ucode_handler_index < ucode_dispatch.size()) {
+        const auto* names = ucode_dispatch[ucode_handler_index]->names;
+        if (names->contains(opcode)) {
+            return names->at(opcode).first;
         } else {
             SPDLOG_CRITICAL("Unhandled OP code: 0x{:X}, for loaded ucode: {}", (uint8_t)opcode,
                             (uint32_t)ucode_handler_index);
@@ -6365,10 +8021,351 @@ static void gfx_set_ucode_handler(UcodeHandlers ucode) {
     }
 }
 
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(USE_GBI_TRACE)
+static std::array<uint8_t, 6> DecodeTri2(const F3DGfx* cmd) {
+    return { static_cast<uint8_t>(C0(17, 7)), static_cast<uint8_t>(C0(9, 7)), static_cast<uint8_t>(C0(1, 7)),
+             static_cast<uint8_t>(C1(17, 7)), static_cast<uint8_t>(C1(9, 7)), static_cast<uint8_t>(C1(1, 7)) };
+}
+
+template <bool Normals, bool Alpha, bool Textured = true>
+static size_t PackReadyTri2Run(F3DGfx* cmd, LoadedVertex* loaded, const int8_t* batchSlots, float* output, size_t limit) {
+    constexpr auto tri2Opcode = static_cast<uint8_t>(F3DEX_G_TRI2);
+    static_assert(f3dDispatch.handlers[tri2Opcode] == gfx_tri2_handler_f3dex);
+    size_t commands = 0;
+    for (; commands < limit && static_cast<uint8_t>(cmd->words.w0 >> 24) == tri2Opcode; ++cmd, ++commands) {
+        const auto indices = DecodeTri2(cmd);
+        // Fallback before touching the loaded-vertex pool if any index is outside
+        // the normal slots. Both triangles must be writable without a flush.
+        if ((indices[0] | indices[1] | indices[2] | indices[3] | indices[4] | indices[5]) >= MAX_VERTICES) {
+            break;
+        }
+        LoadedVertex* const vertices[6] = { &loaded[indices[0]], &loaded[indices[1]], &loaded[indices[2]],
+                                            &loaded[indices[3]], &loaded[indices[4]], &loaded[indices[5]] };
+        const uint8_t history = vertices[0]->mtx_slot;
+        const int8_t slot = batchSlots[history];
+        if (slot < 0 || vertices[1]->mtx_slot != history || vertices[2]->mtx_slot != history ||
+            vertices[3]->mtx_slot != history || vertices[4]->mtx_slot != history || vertices[5]->mtx_slot != history) {
+            break;
+        }
+        const uint8_t matrix = static_cast<uint8_t>(slot);
+        const uint8_t slots[6] = { matrix, matrix, matrix, matrix, matrix, matrix };
+        output += PackShadedVertices<Normals, Alpha, 6, Textured>(output, vertices, slots);
+    }
+    return commands;
+}
+
+constexpr size_t kMaxCachedTri2Commands = 16;
+constexpr size_t kMinCachedTri2Commands = 4;
+
+// The history number can rotate across frames. Compare every packed source
+// byte while requiring all live history bytes to change to one common number.
+// The caller separately checks its resolved draw-palette selector.
+static bool SamePackedInputs(const LoadedVertex* live, const LoadedVertex* saved, size_t count,
+                             uint8_t history, uint8_t oldHistory) {
+    static_assert(sizeof(LoadedVertex) == 32 && offsetof(LoadedVertex, mtx_slot) == 31);
+#if defined(__aarch64__)
+    const uint8x16_t zero = vdupq_n_u8(0);
+    const uint8x16_t historyDelta = vsetq_lane_u8(history ^ oldHistory, zero, 15);
+    uint8x16_t differences = zero;
+    for (size_t i = 0; i < count; ++i) {
+        const auto* a = reinterpret_cast<const uint8_t*>(live + i);
+        const auto* b = reinterpret_cast<const uint8_t*>(saved + i);
+        differences = vorrq_u8(differences, veorq_u8(vld1q_u8(a), vld1q_u8(b)));
+        const auto high = veorq_u8(vld1q_u8(a + 16), vld1q_u8(b + 16));
+        differences = vorrq_u8(differences, veorq_u8(high, historyDelta));
+    }
+    return vmaxvq_u8(differences) == 0;
+#else
+    for (size_t i = 0; i < count; ++i) {
+        if (live[i].mtx_slot != history || saved[i].mtx_slot != oldHistory ||
+            memcmp(live + i, saved + i, offsetof(LoadedVertex, mtx_slot)) != 0) {
+            return false;
+        }
+    }
+    return true;
+#endif
+}
+
+struct PackedTri2Run {
+    uintptr_t address = 0;
+    uint8_t mode = 0;
+    uint8_t firstVertex = 0;
+    uint8_t history = 0;
+    int8_t matrix = -1;
+    std::vector<std::array<uintptr_t, 2>> commands;
+    std::vector<LoadedVertex> input;
+    std::shared_ptr<std::vector<float>> output;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    std::vector<F3DVtx> rawInput;
+    Vertex::RenderPayload sealedInput;
+    size_t sealedInputIndex = 0;
+    uint16_t rawScaleS = 0;
+    uint16_t rawScaleT = 0;
+
+    bool InRender96Load() const {
+        const auto& leaf = sRender96Lazy;
+        return leaf.groupCount != 0 && firstVertex >= leaf.groupFirst &&
+               firstVertex + input.size() <= leaf.groupFirst + leaf.groupCount;
+    }
+
+    void RememberRender96RawInput() {
+        if (InRender96Load()) {
+            const auto& leaf = sRender96Lazy;
+            if (leaf.pendingBorrowed) {
+                sealedInput = leaf.sealedPayload;
+                sealedInputIndex = leaf.groupSourceIndex + firstVertex - leaf.groupFirst;
+                rawInput.clear();
+            } else {
+                sealedInput.reset();
+                rawInput.resize(input.size());
+                memcpy(rawInput.data(), leaf.raw.data() + firstVertex, input.size() * sizeof(F3DVtx));
+            }
+            rawScaleS = leaf.scaleS;
+            rawScaleT = leaf.scaleT;
+        }
+    }
+
+    size_t CopyRender96RawIfValid(const F3DGfx* cmd, uint8_t currentMode, const int8_t* batchSlots,
+                                 float* destination, size_t limit) const {
+        const auto& leaf = sRender96Lazy;
+        if (address != reinterpret_cast<uintptr_t>(cmd) || mode != currentMode || input.empty() ||
+            commands.size() > limit || !InRender96Load() || matrix < 0 || batchSlots[leaf.history] != matrix ||
+            leaf.scaleS != rawScaleS || leaf.scaleT != rawScaleT) {
+            return 0;
+        }
+        if (leaf.pendingBorrowed) {
+            if (!sealedInput || sealedInput.get() != leaf.sealedPayload.get() ||
+                sealedInputIndex != leaf.groupSourceIndex + firstVertex - leaf.groupFirst) {
+                return 0;
+            }
+        } else if (rawInput.size() != input.size() ||
+                   memcmp(rawInput.data(), leaf.raw.data() + firstVertex, rawInput.size() * sizeof(F3DVtx)) != 0) {
+            return 0;
+        }
+        for (const auto& words : commands) {
+            if (cmd->words.w0 != words[0] || cmd->words.w1 != words[1]) {
+                return 0;
+            }
+            ++cmd;
+        }
+        if (sRender96LazyVerify) {
+            for (size_t i = 0; i < input.size(); ++i) {
+                const auto& expected = leaf.expected[firstVertex + i];
+                const auto& cached = input[i];
+                // The normals layout does not use the inherited RGB lanes.
+                if (expected.mtx_slot != leaf.history || cached.mtx_slot != history ||
+                    memcmp(&expected, &cached, offsetof(LoadedVertex, color)) != 0 ||
+                    expected.color.a != cached.color.a ||
+                    memcmp(expected.normal, cached.normal, sizeof(expected.normal)) != 0) {
+                    fputs("Render96 lazy packed inputs mismatch\n", stderr);
+                    abort();
+                }
+            }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            sRender96AuditedPairs += commands.size();
+#endif
+        }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        sRender96RawHitPairs += commands.size();
+        if (leaf.pendingBorrowed) {
+            sRender96SealedHitPairs += commands.size();
+        }
+#endif
+        if (destination) {
+            memcpy(destination, output->data(), output->size() * sizeof(float));
+        }
+        return commands.size();
+    }
+#endif
+
+    size_t CopyIfValid(const F3DGfx* cmd, uint8_t currentMode, const LoadedVertex* loaded,
+                       const int8_t* batchSlots, float* destination, size_t limit) const {
+        if (address != reinterpret_cast<uintptr_t>(cmd) || mode != currentMode || commands.size() > limit) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            ++sTraceTri2LookupRejects;
+#endif
+            return 0;
+        }
+        const uint8_t liveHistory = loaded[firstVertex].mtx_slot;
+        if (batchSlots[liveHistory] != matrix) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            ++sTraceTri2MatrixRejects;
+#endif
+            return 0;
+        }
+        if (!SamePackedInputs(loaded + firstVertex, input.data(), input.size(), liveHistory, history)) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            ++sTraceTri2VertexRejects;
+#endif
+            return 0;
+        }
+        // A different or shorter list can reuse the same address. Compare one
+        // word pair at a time so a changed opcode stops the check before a read
+        // past that command, including at an earlier end-of-list.
+        for (const auto& words : commands) {
+            if (cmd->words.w0 != words[0] || cmd->words.w1 != words[1]) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+                ++sTraceTri2CommandRejects;
+#endif
+                return 0;
+            }
+            ++cmd;
+        }
+        if (destination) {
+            memcpy(destination, output->data(), output->size() * sizeof(float));
+        }
+        return commands.size();
+    }
+
+    bool Store(const F3DGfx* cmd, size_t count, uint8_t currentMode, const LoadedVertex* loaded,
+               const int8_t* batchSlots, const float* packed, size_t packedFloats) {
+        static_assert(sizeof(LoadedVertex) == 32);
+        if (count < kMinCachedTri2Commands) {
+            return false;
+        }
+        const uint8_t firstHistory = loaded[DecodeTri2(cmd)[0]].mtx_slot;
+        uint8_t low = MAX_VERTICES;
+        uint8_t high = 0;
+        // PackReadyTri2Run has already validated these commands and indices.
+        for (size_t i = 0; i < count; ++i) {
+            for (const auto vertex : DecodeTri2(cmd + i)) {
+                if (loaded[vertex].mtx_slot != firstHistory) {
+                    return false;
+                }
+                low = std::min(low, vertex);
+                high = std::max(high, vertex);
+            }
+        }
+
+        for (unsigned vertex = low; vertex <= high; ++vertex) {
+            if (loaded[vertex].mtx_slot != firstHistory) {
+                return false;
+            }
+        }
+
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        rawInput.clear();
+        sealedInput.reset();
+#endif
+        address = reinterpret_cast<uintptr_t>(cmd);
+        mode = currentMode;
+        firstVertex = low;
+        history = firstHistory;
+        matrix = batchSlots[history];
+        commands.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            commands[i] = { cmd[i].words.w0, cmd[i].words.w1 };
+        }
+        input.resize(high - low + 1);
+        memcpy(input.data(), loaded + low, input.size() * sizeof(LoadedVertex));
+        if (!output || output.use_count() > 1) {
+            output = std::make_shared<std::vector<float>>();
+        }
+        output->assign(packed, packed + packedFloats);
+        return true;
+    }
+};
+
+// Fixed-size table of owned data. It holds no references to mutable
+// display-list or texture storage. Each entry has at most 16 commands and
+// 64 live inputs, with an optional identity for an immutable vertex payload.
+static PackedTri2Run& FindPackedTri2Run(const F3DGfx* cmd) {
+    static std::array<PackedTri2Run, 4096> cache;
+    const auto address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cmd));
+    return cache[((address >> 4) * UINT64_C(11400714819323198485)) >> 52];
+}
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+#include "render96-prepared-slices.inc"
+#if !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+#include "render96-whole-leaf.inc"
+#endif
+#endif
+#endif
+
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+static_assert(ucode_dispatch[ucode_f3d] == &f3dDispatch);
+static_assert(f3dDispatch.handlers[static_cast<uint8_t>(RDP_G_RDPLOADSYNC)] == gfx_stubbed_command_handler);
+static_assert(f3dDispatch.handlers[static_cast<uint8_t>(RDP_G_RDPPIPESYNC)] == gfx_stubbed_command_handler);
+static_assert(f3dDispatch.handlers[static_cast<uint8_t>(RDP_G_RDPTILESYNC)] == gfx_stubbed_command_handler);
+static_assert(f3dDispatch.handlers[static_cast<uint8_t>(OTR_G_MARKER)] == gfx_marker_handler_otr);
+
+void Interpreter::Step(bool debuggerActive) {
+    if (!sShortStepEnabled || debuggerActive || ucode_handler_index != ucode_f3d
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        || sRender96Lazy.first != 0
+#endif
+    ) {
+        StepFull(debuggerActive);
+        return;
+    }
+
+    auto& cmd = g_exec_stack.cmd_stack.top();
+    const auto opcode = static_cast<int8_t>(cmd->words.w0 >> 24);
+
+    auto& run = mAdjacentTriangles;
+    // Short commands break triangle and vertex runs just as in StepFull.
+    const auto startShortStep = [&run] {
+        run.previous = 0;
+        run.active = false;
+        run.seeded = false;
+        ++sShortStepDispatches;
+    };
+
+    switch (opcode) {
+        case RDP_G_RDPLOADSYNC:
+        case RDP_G_RDPPIPESYNC:
+        case RDP_G_RDPTILESYNC:
+            // These RDP handlers are stubs. Advance only the current command.
+            startShortStep();
+            ++cmd;
+            return;
+        case OTR_G_MARKER:
+            // Keep the interpreter lookup and audit inside the stock handler.
+            startShortStep();
+            if (!gfx_marker_handler_otr(&cmd)) {
+                ++cmd;
+            }
+            return;
+        default:
+            break;
+    }
+
+    const auto handler = f3dDispatch.handlers[static_cast<uint8_t>(opcode)];
+    if (opcode == F3DEX2_G_LOAD_UCODE || !handler || handler == gfx_tri1_handler_f3d ||
+        handler == gfx_tri2_handler_f3dex || handler == gfx_vtx_hash_handler_custom) {
+        StepFull(debuggerActive);
+        return;
+    }
+
+    startShortStep();
+    if (handler(&cmd)) {
+        return;
+    }
+    ++cmd;
+    run.active = false;
+}
+
+void Interpreter::StepFull(bool debuggerActive) {
+#elif defined(GHOSTSHIP_SWITCH_DEKO3D)
+void Interpreter::Step(bool debuggerActive) {
+#else
 static void gfx_step() {
+#endif
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    auto& cmd = g_exec_stack.cmd_stack.top();
+#else
     auto& cmd = g_exec_stack.currCmd();
-    auto cmd0 = cmd;
+#endif
     int8_t opcode = (int8_t)(cmd->words.w0 >> 24);
+
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    if (sRender96Lazy.first) {
+        CheckRender96LazyStep(*this, cmd, opcode, debuggerActive);
+    }
+#endif
+#if defined(GHOSTSHIP_SWITCH_TRACE) && defined(GHOSTSHIP_SWITCH_DEKO3D)
+    CheckRender96LiveStep(cmd, opcode, debuggerActive);
+#endif
 
 #ifdef USE_GBI_TRACE
     if (cmd->words.trace.valid && mConsoleVariable->GetInteger("gEnableGFXTrace", 0)) {
@@ -6383,50 +8380,227 @@ static void gfx_step() {
     }
 #endif
 
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    auto& run = mAdjacentTriangles;
+    const uintptr_t previous = run.previous;
+    run.previous = 0;
+    run.active = false;
+#endif
     if (opcode == F3DEX2_G_LOAD_UCODE) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        run.seeded = false;
+#endif
         gfx_set_ucode_handler((UcodeHandlers)(cmd->words.w0 & 0xFFFFFF));
         ++cmd;
         return;
         // Instead of having a handler for each ucode for switching ucode, just check for it early and return.
     }
 
-    if (otrHandlers.contains(opcode)) {
-        // OTR filepath handlers expect w1 to be a valid string pointer.
-        // Guard against null or N64-segment addresses that would crash in strlen/strncmp.
-        if (opcode == OTR_G_VTX_OTR_FILEPATH || opcode == OTR_G_SETTIMG_OTR_FILEPATH ||
-            opcode == OTR_G_DL_OTR_FILEPATH || opcode == OTR_G_PUSHCD || opcode == OTR_G_MTX_OTR_FILEPATH) {
-            uintptr_t w1 = (uintptr_t)cmd->words.w1;
-            if (w1 < 0x10000
-#if UINTPTR_MAX > 0xFFFFFFFFu
-                // On 64-bit: filter kernel/sentinel addresses.
-                || w1 > 0x0000FFFFFFFFFFFFull
+    const bool validUcode = ucode_handler_index < ucode_dispatch.size();
+    const auto* dispatch = validUcode ? ucode_dispatch[ucode_handler_index] : &invalidUcodeDispatch;
+    const auto handler = dispatch->handlers[static_cast<uint8_t>(opcode)];
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    const bool tri2 = ucode_handler_index == ucode_f3d && handler == gfx_tri2_handler_f3dex;
+    run.active = run.enabled && !debuggerActive && ucode_handler_index == ucode_f3d &&
+                 (handler == gfx_tri1_handler_f3d || tri2);
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    sTraceTri2Commands += tri2;
 #endif
-            ) {
-                ++g_exec_stack.currCmd();
-                return;
-            }
+    const auto address = reinterpret_cast<uintptr_t>(cmd);
+    const bool consecutive = previous != 0 && address > previous && address - previous == sizeof(F3DGfx);
+    // A cached vertex load writes vertex slots. Keep setup only while it has
+    // no light coefficients to refresh and preserves the pending draw batch.
+    const bool canContinueVertex = run.seeded && consecutive && run.enabled && !debuggerActive &&
+                                   ucode_handler_index == ucode_f3d && handler == gfx_vtx_hash_handler_custom &&
+                                   !mRsp->lights_changed;
+    const bool cachedVertexSource = canContinueVertex && cmd->words.w1 > 0xFFFFF;
+    bool vertexContinuation = cachedVertexSource;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    if (canContinueVertex && !cachedVertexSource && sRender96Lazy.sealedPayload) {
+        sRender96Lazy.borrowedCommand = 0;
+        vertexContinuation = true;
+    }
+#endif
+    const uint64_t drawsBeforeLoad = vertexContinuation ? mFrameTiming.draws : 0;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    const bool considerPrepared = sRender96PreparedEnabled && run.active && tri2 && sRender96Lazy.first != 0;
+    const size_t queuedBeforePair = considerPrepared ? mBufVboNumTris : 0;
+    const bool firstPreparedPair = considerPrepared && (sRender96PreparedFirstBatches || sRender96PreparedTails) &&
+                                   sRender96Lazy.firstTriangle == address;
+    const uint64_t drawsBeforeFirstPair = firstPreparedPair ? mFrameTiming.draws : 0;
+    if (considerPrepared) {
+        sRender96PreparedCapacity = false;
+    }
+#endif
+    run.seeded = run.seeded && consecutive && (run.active || vertexContinuation);
+#ifndef USE_GBI_TRACE
+    const auto& packing = run.packing;
+    // Leave the flush-triggering triangle to the interpreter. Consumed commands
+    // then cannot change the batch palette or need a different setup mid-TRI2.
+    const size_t availablePairs = (MAX_TRI_BUFFER - 1 - mBufVboNumTris) / 2;
+    if (run.active && run.seeded && tri2 && availablePairs &&
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        !firstPreparedPair &&
+#endif
+        !(packing.usedTextures[0] && packing.usedTextures[1]) && (packing.usedShade || packing.normalsInShade)) {
+        const bool textured = packing.usedTextures[0] || packing.usedTextures[1];
+        const auto mode = static_cast<uint8_t>((textured << 2) | (packing.normalsInShade << 1) | packing.useAlpha);
+        const size_t limit = std::min(availablePairs, kMaxCachedTri2Commands);
+        const size_t floatsPerPair = 6 * (8 + 2 * textured + packing.useAlpha);
+        float* const output = mBufVbo + mBufVboLen;
+        auto& cache = FindPackedTri2Run(cmd);
+        size_t consumed = 0;
+        float* const cachedDestination = mDeferVertexCopies ? nullptr : output;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        const bool rawEligible = packing.normalsInShade && sRender96Lazy.groupCount != 0;
+        if (rawEligible) {
+            const size_t leafCommands = (sRender96Lazy.last - address) / sizeof(F3DGfx);
+            consumed = cache.CopyRender96RawIfValid(cmd, mode, mBatchSlotForHistory, cachedDestination,
+                                                   std::min(limit, leafCommands));
         }
-        if (otrHandlers.at(opcode).second(&cmd)) {
+#endif
+        if (consumed == 0) {
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (sRender96Lazy.pending) {
+                PublishRender96Slots(*this);
+            }
+#endif
+            consumed = cache.CopyIfValid(cmd, mode, mRsp->loaded_vertices, mBatchSlotForHistory,
+                                         cachedDestination, limit);
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (consumed != 0 && rawEligible) {
+                cache.RememberRender96RawInput();
+            }
+#endif
+        }
+        if (mDeferVertexCopies && consumed != 0) {
+            assert(cache.output->size() == floatsPerPair * consumed);
+            mDeferredVertices.push_back({ mBufVboLen, cache.output });
+        }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        const bool render96CacheHit = consumed != 0;
+#endif
+        if (consumed == 0) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            if (sRender96Live.serial) {
+                // A fresh pack attempt can read current loaded vertices even
+                // when it rejects the first pair. Bound it by the whole group.
+                sRender96Live.group.readMask |= Render96LiveGroupMask();
+            }
+#endif
+            const auto pack = [&]<bool Textured, bool Normals, bool Alpha> {
+                return PackReadyTri2Run<Normals, Alpha, Textured>(
+                    cmd, mRsp->loaded_vertices, mBatchSlotForHistory, output, limit);
+            };
+            const auto byShading = [&]<bool Textured> {
+                return packing.normalsInShade
+                           ? (packing.useAlpha ? pack.template operator()<Textured, true, true>()
+                                               : pack.template operator()<Textured, true, false>())
+                           : (packing.useAlpha ? pack.template operator()<Textured, false, true>()
+                                               : pack.template operator()<Textured, false, false>());
+            };
+            consumed = textured ? byShading.template operator()<true>() : byShading.template operator()<false>();
+            [[maybe_unused]] const bool stored = cache.Store(cmd, consumed, mode, mRsp->loaded_vertices,
+                                                               mBatchSlotForHistory, output, consumed * floatsPerPair);
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (stored && rawEligible) {
+                cache.RememberRender96RawInput();
+            }
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            sTraceStoredTri2Runs += stored;
+#endif
+        }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        else {
+            sTraceCachedTri2Commands += consumed;
+            sTraceCachedUntexturedPairs += textured ? 0 : consumed;
+            ++sTraceCachedTri2Runs;
+        }
+#endif
+        if (consumed != 0) {
+            mBufVboNumTris += 2 * consumed;
+            mBufVboLen += floatsPerPair * consumed;
+            cmd += consumed;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+            if (sRender96Lazy.first) {
+                sRender96Lazy.next = reinterpret_cast<uintptr_t>(cmd);
+            }
+#endif
+            run.previous = reinterpret_cast<uintptr_t>(cmd - 1);
+            run.active = false;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            RecordRender96PackedAdvance(cmd, consumed, render96CacheHit);
+            sTraceTri2Commands += consumed - 1;
+            sTraceTriangleReuses += 2 * consumed;
+            sTracePackedTri2Commands += consumed;
+            sTraceUntexturedPairs += textured ? 0 : consumed;
+            ++sTracePackedTri2Runs;
+#endif
             return;
         }
-    } else if (rdpHandlers.contains(opcode)) {
-        if (rdpHandlers.at(opcode).second(&cmd)) {
-            return;
-        }
-    } else if (ucode_handler_index < ucode_handlers.size()) {
-        if (ucode_handlers[ucode_handler_index]->contains(opcode)) {
-            if (ucode_handlers[ucode_handler_index]->at(opcode).second(&cmd)) {
-                return;
-            }
+    }
+#endif
+    if (run.active) {
+        // Step already owns the active interpreter. Use the same decoders as
+        // the dispatch table without another lookup through the global instance.
+        if (tri2) {
+            SubmitF3dexTriangles(*this, cmd);
         } else {
-            SPDLOG_CRITICAL("Unhandled OP code: 0x{:X}, for loaded ucode: {}", (uint8_t)opcode,
-                            (uint32_t)ucode_handler_index);
+            SubmitF3dTriangle(*this, cmd);
         }
+    } else
+#endif
+    if (handler != nullptr) {
+        if (handler(&cmd)) {
+            return;
+        }
+    } else if (validUcode) {
+        SPDLOG_CRITICAL("Unhandled OP code: 0x{:X}, for loaded ucode: {}", (uint8_t)opcode,
+                        (uint32_t)ucode_handler_index);
     } else {
         SPDLOG_CRITICAL("Unhandled OP code: 0x{:X}, invalid ucode: {}", (uint8_t)opcode, (uint32_t)ucode_handler_index);
     }
 
     ++cmd;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    if (run.active && reinterpret_cast<uintptr_t>(cmd) == address + sizeof(F3DGfx)) {
+        run.previous = address;
+    } else if (vertexContinuation && drawsBeforeLoad == mFrameTiming.draws &&
+               reinterpret_cast<uintptr_t>(cmd) == address + 2 * sizeof(F3DGfx)) {
+        bool loaded = cachedVertexSource;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        loaded |= sRender96Lazy.borrowedCommand == address;
+#endif
+        if (loaded) {
+            // Hashed vertices consume a second word with the resource key.
+            run.previous = address + sizeof(F3DGfx);
+#ifdef GHOSTSHIP_SWITCH_TRACE
+            ++sTraceVertexContinuations;
+#endif
+        }
+    }
+    run.active = false;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    if (considerPrepared && sRender96Lazy.first != 0) {
+        if (sRender96PreparedCapacity && queuedBeforePair == MAX_TRI_BUFFER - 2 && mBufVboNumTris == 0) {
+            sRender96Lazy.capacityBoundary = reinterpret_cast<uintptr_t>(cmd);
+        } else if (firstPreparedPair && !sRender96PreparedCapacity && mBufVboNumTris == 2 &&
+                   mFrameTiming.draws - drawsBeforeFirstPair == uint64_t(queuedBeforePair != 0)) {
+            // The stock first pair either began in an empty batch or flushed
+            // the inherited batch before appending both of its triangles.
+#if !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+            if (!sRender96WholeEnabled || !TryRender96WholeLeaf(*this, cmd))
+#endif
+            {
+                TryRender96PreparedSlice(*this, cmd, true);
+            }
+        } else if (queuedBeforePair == 0 && mBufVboNumTris == 2) {
+            TryRender96PreparedSlice(*this, cmd, false);
+        }
+    }
+#endif
+#endif
 }
 
 void Interpreter::SpReset() {
@@ -6437,6 +8611,9 @@ void Interpreter::SpReset() {
     mRsp->modelview_matrix_stack_size = 1;
     mRsp->current_num_lights = 2;
     mRsp->lights_changed = true;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    mDirectionalLightingValid = false;
+#endif
     mMtxCurrentValid = false;
     mRsp->lookat[0].dir[0] = 0;
     mRsp->lookat[0].dir[1] = 127;
@@ -6466,6 +8643,13 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
                        std::shared_ptr<Ship::ResourceManager> resourceManager) {
     mWapi = wapi;
     mRapi = rapi;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    mDirectionalLightingValid = false;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+    mLightingPrefixEnabled = false;
+    mLightingPrefixSynchronized = false;
+#endif
+#endif
     mResourceManager = std::move(resourceManager);
     sResourceManager = mResourceManager;
     mConsoleVariable = std::move(consoleVariable);
@@ -6473,7 +8657,7 @@ void Interpreter::Init(class GfxWindowBackend* wapi, class GfxRenderingAPI* rapi
     mRapi->Init();
     mRapi->UpdateFramebufferParameters(0, width, height, 1, false, true, true, true);
     mCurDimensions.internal_mul = mConsoleVariable->GetFloat(CVAR_INTERNAL_RESOLUTION, 1);
-    mMsaaLevel = mConsoleVariable->GetInteger(CVAR_MSAA_VALUE, 1);
+    SetMsaaLevel(mConsoleVariable->GetInteger(CVAR_MSAA_VALUE, 1));
 
     mCurDimensions.width = width;
     mCurDimensions.height = height;
@@ -6585,13 +8769,16 @@ void Interpreter::StartFrame() {
 
     mPrvDimensions = mCurDimensions;
     mPrevNativeDimensions = mNativeDimensions;
-    const bool postPassesActive = HasPostPasses();
-    if (!ViewportMatchesRendererResolution() || mMsaaLevel > 1 || postPassesActive) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    if (strcmp(mRapi->GetName(), "deko3d") == 0) {
+        mCrtFilterActive = static_cast<GfxRenderingAPIDeko3d*>(mRapi)->SetCrtFilterEnabled(
+            mConsoleVariable->GetInteger("gEnhancements.Graphics.CrtFilter", 0) != 0);
+    }
+#endif
+    const bool needsGameTexture = !ViewportMatchesRendererResolution() || HasPostPasses() || mCrtFilterActive;
+    if (needsGameTexture || mMsaaLevel > 1) {
         mRendersToFb = true;
-        if (!ViewportMatchesRendererResolution()) {
-            mRapi->UpdateFramebufferParameters(mGameFb, mCurDimensions.width, mCurDimensions.height, mMsaaLevel, true,
-                                               true, true, true);
-        } else if (postPassesActive) {
+        if (needsGameTexture) {
             mRapi->UpdateFramebufferParameters(mGameFb, mCurDimensions.width, mCurDimensions.height, mMsaaLevel, true,
                                                true, true, true);
         } else {
@@ -6600,8 +8787,8 @@ void Interpreter::StartFrame() {
             mRapi->UpdateFramebufferParameters(mGameFb, mGfxCurrentWindowDimensions.width,
                                                mGfxCurrentWindowDimensions.height, mMsaaLevel, false, true, true, true);
         }
-        if (mMsaaLevel > 1 && (!ViewportMatchesRendererResolution() || postPassesActive)) {
-            // Single-sample resolve target for the post chain; matches the game fb.
+        if (mMsaaLevel > 1 && needsGameTexture) {
+            // Single-sample game image for post effects or GUI compositing.
             mRapi->UpdateFramebufferParameters(mGameFbMsaaResolved, mCurDimensions.width, mCurDimensions.height, 1,
                                                false, false, false, false);
         }
@@ -6609,6 +8796,11 @@ void Interpreter::StartFrame() {
         mRendersToFb = false;
     }
 
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    SwitchTraceInternal(mRendersToFb ? mCurDimensions.width : mGfxCurrentWindowDimensions.width,
+                        mRendersToFb ? mCurDimensions.height : mGfxCurrentWindowDimensions.height);
+    SwitchTraceViewport(mGameWindowViewport.width, mGameWindowViewport.height);
+#endif
     mFbActive = false;
 }
 
@@ -6662,7 +8854,7 @@ void Interpreter::RunGuiOnly() {
         mRapi->StartDrawToFramebuffer(0, 1);
         mRapi->ClearFramebuffer(true, true);
         if (mMsaaLevel > 1) {
-            if (!ViewportMatchesRendererResolution()) {
+            if (!ViewportMatchesRendererResolution() || mCrtFilterActive) {
                 mRapi->ResolveMSAAColorBuffer(mGameFbMsaaResolved, mGameFb);
                 mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFbMsaaResolved);
             } else {
@@ -6680,8 +8872,170 @@ void Interpreter::RunGuiOnly() {
     }
 }
 
-void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
-                      const std::unordered_map<Gfx*, Gfx*>& dl_replacements) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+#include "ccm-pan-witness.inc"
+#endif
+
+void Interpreter::Run(Gfx* commands, const MatrixReplacements& mtx_replacements,
+                      const DisplayListReplacements& dl_replacements) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    const bool ccmWorkload = CcmPanEligible(PhaseCcmProbeWorkload);
+    CcmRunCounters ccmRunStart{};
+    if (ccmWorkload) {
+        ccmRunStart = {mFrameTiming.draws, mFrameTiming.tris, 0, 0};
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        ccmRunStart.leaves = sRender96WholeBucket.leaves;
+        ccmRunStart.tri2 = sRender96WholeBucket.tri2;
+#endif
+    }
+#endif
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    mAdjacentTriangles = {};
+    mAdjacentTriangles.enabled = strcmp(mRapi->GetName(), "deko3d") == 0;
+    static const bool hashOwnerFlag = [] {
+        if (FILE* flag = fopen("./render96-hash-owner-reuse.on", "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    }();
+    static const bool hashOwnerAudit = [] {
+        if (FILE* flag = fopen("./render96-hash-owner-audit.on", "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    }();
+    static const bool resolvedHashRequests = [] {
+        if (FILE* flag = fopen("./fast3d-resolved-hash-requests.on", "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    }();
+    static const bool resolvedHashRequestsAudit = [] {
+        if (FILE* flag = fopen("./fast3d-resolved-hash-requests-audit.on", "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    }();
+    HashOwnerFrame<sFast3dHashListOwners> ownerFrame(hashOwnerFlag && mAdjacentTriangles.enabled, hashOwnerAudit,
+                                                    resolvedHashRequests, resolvedHashRequestsAudit);
+#ifndef GHOSTSHIP_SWITCH_TRACE
+    static const auto materialMarker = [](const char* path) {
+        if (FILE* flag = fopen(path, "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    };
+    if (mAdjacentTriangles.enabled) {
+        static const bool lightingPrefix = [] {
+            if (FILE* flag = fopen("./render96-lighting-prefix.on", "r")) {
+                fclose(flag);
+                SPDLOG_INFO("Render96 lighting prefix preparation enabled");
+                return true;
+            }
+            return false;
+        }();
+        mLightingPrefixEnabled = lightingPrefix;
+    }
+    static const bool materialTextureReuse = materialMarker("./render96-material-texture-reuse.on");
+    static const bool materialLightReuse = materialMarker("./render96-material-light-reuse.on");
+    static const bool materialSelectionAudit = materialMarker("./render96-material-selection-audit.on");
+#ifndef USE_GBI_TRACE
+    static const bool shortStep = materialMarker("./fast3d-short-step.on");
+    sShortStepEnabled = shortStep;
+    static const bool commandInterpreterBorrow = materialMarker("./fast3d-command-interpreter-borrow.on");
+    static const bool commandInterpreterAudit = materialMarker("./fast3d-command-interpreter-audit.on");
+    sCommandInterpreterBorrowEnabled = mAdjacentTriangles.enabled && commandInterpreterBorrow;
+#endif
+    MaterialOwnerScope<sMaterialTextureOwners> materialTextures(mAdjacentTriangles.enabled && materialTextureReuse,
+                                                               materialSelectionAudit);
+    MaterialOwnerScope<sMaterialLightOwners> materialLights(mAdjacentTriangles.enabled && materialLightReuse,
+                                                           materialSelectionAudit);
+#endif
+    static const bool deferVertices = [] {
+        if (FILE* flag = fopen("./deferred-vertex-upload.on", "r")) {
+            fclose(flag);
+            return true;
+        }
+        return false;
+    }();
+    mDeferVertexCopies = mAdjacentTriangles.enabled && deferVertices;
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    FinishRender96LazyLeaf(*this);
+    static const bool preparedInputs = HasRender96Flag("./render96-prepared-inputs.on");
+    static const bool preparedGeometry = HasRender96Flag("./render96-prepared-slices.on");
+    static const bool preparedTails = HasRender96Flag("./render96-prepared-tail.on");
+    sRender96PreparedCapacity = false;
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    static const bool lazyVertices = HasRender96Flag("./render96-lazy-vertices.on");
+    static const bool verifyLazyVertices = HasRender96Flag("./render96-lazy-verify.on");
+    static const bool sealedSource = HasRender96Flag("./render96-sealed-source.on");
+    static const bool rangeJournal = HasRender96Flag("./render96-range-journal.on");
+    static const bool preparedAudit = HasRender96Flag("./render96-prepared-audit.on");
+    static const bool observeLeaves = HasRender96Flag("./render96-leaf-observe.on");
+    sRender96LazyEnabled = mAdjacentTriangles.enabled && lazyVertices && !observeLeaves;
+    sRender96LazyVerify = sRender96LazyEnabled && verifyLazyVertices;
+    sRender96SealedEnabled = sRender96LazyEnabled && sealedSource;
+    sRender96RangeEnabled = sRender96SealedEnabled && rangeJournal;
+    sRender96PreparedInputs = sRender96SealedEnabled && preparedInputs;
+    sRender96PreparedEnabled = sRender96PreparedInputs && preparedGeometry && mDeferVertexCopies &&
+                              !sRender96LazyVerify;
+    sRender96PreparedVerify = sRender96PreparedEnabled && preparedAudit;
+    sRender96PreparedAttempts = sRender96PreparedBuilds = sRender96PreparedHits = sRender96PreparedAudited = 0;
+    sRender96TailAttempts = sRender96TailHits = sRender96TailAudited = 0;
+    sRender96RangeLoads = sRender96RangePeak = sRender96RangePublished = 0;
+    sRender96SealedRecords = sRender96SealedHitPairs = sRender96SealedLeaves = 0;
+    sRender96LazyRecords = sRender96PublishedRecords = sRender96OverwrittenRecords = 0;
+    sRender96RawHitPairs = sRender96AuditedPairs = sRender96AuditedLeaves = 0;
+#else
+    static const bool filterLeaves = HasRender96Flag("./render96-prepared-leaf-filter.on");
+    static const bool preparedFirstBatches = HasRender96Flag("./render96-prepared-first-batch.on");
+    sRender96PreparedInputs = mAdjacentTriangles.enabled && preparedInputs;
+    sRender96PreparedFilterLeaves = sRender96PreparedInputs && filterLeaves;
+    sRender96LazyEnabled = sRender96SealedEnabled = sRender96PreparedInputs;
+    sRender96PreparedEnabled = sRender96PreparedInputs && preparedGeometry && mDeferVertexCopies;
+    sRender96PreparedFirstBatches = sRender96PreparedEnabled && preparedFirstBatches;
+#ifndef USE_GBI_TRACE
+    static const bool wholeLeaf = HasRender96Flag("./render96-whole-leaf.on");
+    static const bool wholeUnshaded = HasRender96Flag("./render96-whole-leaf-unshaded.on");
+    static const bool wholeTexgen = wholeLeaf && HasRender96Flag("./render96-whole-leaf-lighting.on");
+    sRender96WholeEnabled = sRender96PreparedEnabled && wholeLeaf;
+    sRender96WholeUnshaded = sRender96WholeEnabled && wholeUnshaded;
+    sRender96WholeTexgenEnabled = sRender96WholeEnabled && wholeTexgen;
+#endif
+#endif
+    sRender96PreparedTails = sRender96PreparedEnabled && preparedTails;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+    static const bool resolvedVertexRequests = HasRender96Flag("./render96-resolved-vertex-requests.on");
+    static const bool auditResolvedVertexRequests =
+        resolvedVertexRequests && HasRender96Flag("./render96-resolved-vertex-requests-audit.on");
+    HashOwnerFrame<sFast3dVertexHashOwners> vertexOwners(sRender96SealedEnabled && resolvedVertexRequests,
+                                                        false, true, auditResolvedVertexRequests);
+#endif
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    sObserveRender96ThisRun = ObserveRender96ThisRun();
+    sRender96NextSerial = 0;
+    sTraceTri2Commands = 0;
+    sTraceTriangleSetups = 0;
+    sTraceTriangleReuses = 0;
+    sTraceVertexContinuations = 0;
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(GBI_FLOATS) && defined(__aarch64__) && defined(__AARCH64EL__)
+    sTraceVertexDecodeEligible = sTraceVertexDecodeOptimized = sTraceVertexDecodeVerified = 0;
+#endif
+    sTracePackedTri2Commands = 0;
+    sTracePackedTri2Runs = 0;
+    sTraceCachedTri2Commands = 0;
+    sTraceCachedTri2Runs = 0;
+    sTraceStoredTri2Runs = 0;
+    sTraceUntexturedPairs = sTraceCachedUntexturedPairs = 0;
+    sTraceTri2LookupRejects = sTraceTri2MatrixRejects = sTraceTri2VertexRejects = sTraceTri2CommandRejects = 0;
+#endif
+#endif
     const auto runStart = std::chrono::steady_clock::now();
     const double sinceLastRunMs = mLastRunStart.time_since_epoch().count() == 0
                                       ? 0.0
@@ -6731,6 +9085,18 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mGetPixelDepthPending.clear();
     mGetPixelDepthCached.clear();
 
+    struct RestoreReplacements {
+        const MatrixReplacements*& matrixSlot;
+        const DisplayListReplacements*& displayListSlot;
+        const MatrixReplacements* previousMatrix = matrixSlot;
+        const DisplayListReplacements* previousDisplayList = displayListSlot;
+
+        ~RestoreReplacements() {
+            matrixSlot = previousMatrix;
+            displayListSlot = previousDisplayList;
+        }
+    } restoreReplacements{ mCurMtxReplacements, mCurDlReplacements };
+
     mCurMtxReplacements = &mtx_replacements;
     mCurDlReplacements = &dl_replacements;
 
@@ -6752,27 +9118,85 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
     mRenderingState.scissor = {};
 
     auto dbg = mGfxDebugger;
-    g_exec_stack.start((F3DGfx*)commands);
-    while (!g_exec_stack.cmd_stack.empty()) {
-        auto cmd = g_exec_stack.cmd_stack.top();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    auto* const ccmPan = BeginCcmPanSlot();
+    TextureSplitSlotScope textureSplitScope;
+    const bool legacyFlushSample = gPhaseWitnessEnabled && gPhaseWitnessSlot != PhaseNoSlot &&
+                                   gPhaseWitnessPush % PhaseFlushPeriod == 0;
+    PhaseWitnessMarkSlot(PhaseLoopBegin, 0, 0);
+    sMeasurePhaseFlush = legacyFlushSample || ccmPan != nullptr;
+    if (sMeasurePhaseFlush) {
+        sPhaseFlushTicks = 0;
+        sPhaseFlushCount = 0;
+    }
+#endif
+    {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        Ship::Fast3dResourceLoadScope resources;
+#endif
+        g_exec_stack.start((F3DGfx*)commands);
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+        CommandInterpreterScope commandInterpreter(this, sCommandInterpreterBorrowEnabled && !dbg->IsDebugging(),
+                                                  commandInterpreterAudit);
+#endif
+        while (!g_exec_stack.cmd_stack.empty()) {
+            auto cmd = g_exec_stack.cmd_stack.top();
 
-        if (dbg->IsDebugging()) {
-            g_exec_stack.gfx_path.push_back(cmd);
-            if (dbg->HasBreakPoint(g_exec_stack.gfx_path)) {
-                // On a breakpoint with the active framebuffer still set, we need to reset back to prevent
-                // soft locking the renderer
-                if (mFbActive) {
-                    mFbActive = 0;
-                    mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, 1);
+            const bool debuggerActive = dbg->IsDebugging();
+            if (debuggerActive) {
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+                FinishRender96LazyLeaf(*this);
+#endif
+                g_exec_stack.gfx_path.push_back(cmd);
+                if (dbg->HasBreakPoint(g_exec_stack.gfx_path)) {
+                    // On a breakpoint with the active framebuffer still set, we need to reset back to prevent
+                    // soft locking the renderer
+                    if (mFbActive) {
+                        mFbActive = 0;
+                        mRapi->StartDrawToFramebuffer(mRendersToFb ? mGameFb : 0, 1);
+                    }
+
+                    break;
                 }
-
-                break;
+                g_exec_stack.gfx_path.pop_back();
             }
-            g_exec_stack.gfx_path.pop_back();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+            if (ccmPan) {
+                const auto opcode = (uint8_t)(cmd->words.w0 >> 24);
+                const auto ucode = (unsigned)ucode_handler_index;
+                const uint64_t priorFlush = sPhaseFlushTicks;
+                const uint64_t start = PhaseWitnessNow();
+                Step(debuggerActive);
+                const uint64_t elapsed = PhaseWitnessNow() - start;
+                RecordCcmPanStep(*ccmPan, opcode, ucode, elapsed, sPhaseFlushTicks - priorFlush);
+            } else {
+                Step(debuggerActive);
+            }
+#elif defined(GHOSTSHIP_SWITCH_DEKO3D)
+            Step(debuggerActive);
+#else
+            gfx_step();
+#endif
         }
-        gfx_step();
     }
 
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseLoopEnd, 0, 0);
+    textureSplitScope.Finish();
+    sMeasurePhaseFlush = false;
+    if (legacyFlushSample) {
+        PhaseWitnessMarkSlot(PhaseLoopFlushSample, sPhaseFlushCount, sPhaseFlushTicks);
+    }
+    if (ccmPan) {
+        EndCcmPanSlot(*ccmPan, sPhaseFlushCount, sPhaseFlushTicks);
+    }
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    EndRender96LiveLeaf(Render96IncompleteLeaf);
+#endif
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    FinishRender96LazyLeaf(*this);
+#endif
     Flush();
     mGfxFrameBuffer = 0;
     currentDir = std::stack<std::string>();
@@ -6789,7 +9213,7 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
             // Post-processed image; MSAA was already resolved inside the chain
             mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(postOutputFb);
         } else if (mMsaaLevel > 1) {
-            if (!ViewportMatchesRendererResolution()) {
+            if (!ViewportMatchesRendererResolution() || mCrtFilterActive) {
                 mRapi->ResolveMSAAColorBuffer(mGameFbMsaaResolved, mGameFb);
                 mGfxFrameBuffer = (uintptr_t)mRapi->GetFramebufferTextureId(mGameFbMsaaResolved);
             } else {
@@ -6806,6 +9230,16 @@ void Interpreter::Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_r
         assert(0 && "active framebuffer was never reset back to original");
     }
 
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    if (ccmWorkload) {
+        CcmRunCounters ccmRunEnd{mFrameTiming.draws, mFrameTiming.tris, 0, 0};
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        ccmRunEnd.leaves = sRender96WholeBucket.leaves;
+        ccmRunEnd.tri2 = sRender96WholeBucket.tri2;
+#endif
+        RecordCcmRunCounters(ccmRunStart, ccmRunEnd);
+    }
+#endif
     ReportSpike(sinceLastRunMs,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - runStart).count());
 }
@@ -6820,17 +9254,83 @@ void Interpreter::ReportSpike(double sinceLastRunMs, double renderMs) {
                     sinceLastRunMs, renderMs, mSpikeStats.shaders, mSpikeStats.shaderMs, mSpikeStats.textures,
                     mSpikeStats.textureMs, mSpikeStats.slowestTextureMs, mSpikeStats.slowestTexture);
     }
+#ifdef GHOSTSHIP_SWITCH_TRACE
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    SwitchTraceEvent("tri_setup_work", sTraceTri2Commands, sTraceTriangleSetups, sTraceTriangleReuses);
+    if (sObserveRender96ThisRun) {
+        SwitchTraceEvent("render96_leaf_sample", kRender96LeafSamplePeriod, 0, 0);
+    }
+    SwitchTraceEvent("tri_vertex_continuations", sTraceVertexContinuations, 0, 0);
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    SwitchTraceEvent("render96_lazy_writes", sRender96LazyRecords, sRender96PublishedRecords,
+                     sRender96OverwrittenRecords);
+    SwitchTraceEvent("render96_lazy_hits", sRender96RawHitPairs, sRender96AuditedPairs, sRender96AuditedLeaves);
+    SwitchTraceEvent("render96_sealed_source", sRender96SealedRecords, sRender96SealedHitPairs, sRender96SealedLeaves);
+    SwitchTraceEvent("render96_range_journal", sRender96RangeLoads, sRender96RangePeak, sRender96RangePublished);
+    if (sRender96PreparedAudit.entry != nullptr) {
+        fputs("Render96 prepared slice audit missed its stock boundary\n", stderr);
+        abort();
+    }
+    SwitchTraceEvent("render96_prepared_slices", sRender96PreparedAttempts, sRender96PreparedHits,
+                     sRender96PreparedAudited);
+    SwitchTraceEvent("render96_prepared_builds", sRender96PreparedBuilds, 0, 0);
+    SwitchTraceEvent("render96_tail_slices", sRender96TailAttempts, sRender96TailHits, sRender96TailAudited);
+#endif
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && defined(GBI_FLOATS) && defined(__aarch64__) && defined(__AARCH64EL__)
+    SwitchTraceEvent("vertex_decode_neon", sTraceVertexDecodeEligible, sTraceVertexDecodeOptimized,
+                     sTraceVertexDecodeVerified);
+#endif
+    SwitchTraceEvent("tri_packed_runs", sTracePackedTri2Commands, sTracePackedTri2Runs, 0);
+    SwitchTraceEvent("tri_cached_runs", sTraceCachedTri2Commands, sTraceCachedTri2Runs, sTraceStoredTri2Runs);
+    SwitchTraceEvent("tri_untextured_runs", sTraceUntexturedPairs, sTraceCachedUntexturedPairs, 0);
+    SwitchTraceEvent("tri_cached_rejects", sTraceTri2LookupRejects, sTraceTri2MatrixRejects, sTraceTri2VertexRejects);
+    SwitchTraceEvent("tri_cached_cmd_rejects", sTraceTri2CommandRejects, 0, 0);
+#endif
+    // These are synchronous imports after a texture-cache miss, including backend waits.
+    SwitchTraceEvent("texture_import_work", mSpikeStats.textures,
+                     static_cast<uint64_t>(mSpikeStats.textureMs * 1000000.0),
+                     static_cast<uint64_t>(mSpikeStats.slowestTextureMs * 1000000.0));
+#endif
     mSpikeStats = {};
 
     const auto now = std::chrono::steady_clock::now();
     if (mFrameTiming.since.time_since_epoch().count() == 0) {
         mFrameTiming.since = now;
     }
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    if (sFast3dHashListOwners) {
+        const auto& counts = sFast3dHashListOwners->counts;
+        sHashListOwnerBucket.requests += counts.requests;
+        sHashListOwnerBucket.reused += counts.reused;
+        sHashListOwnerBucket.stockWarm += counts.stockWarm;
+        sHashListOwnerBucket.fallbacks += counts.fallbacks;
+        sHashListOwnerBucket.publications += counts.publications;
+        sHashListOwnerBucket.audited += counts.audited;
+        sHashListOwnerBucket.resolved += counts.resolved;
+        sHashListOwnerBucket.resolvedAudited += counts.resolvedAudited;
+        sHashListOwnerBucket.materialRequests += counts.materialRequests;
+        sHashListOwnerBucket.emptyMaterialSkips += counts.emptyMaterialSkips;
+    }
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+    if (sFast3dVertexHashOwners) {
+        const auto& counts = sFast3dVertexHashOwners->counts;
+        sVertexHashOwnerBucket.requests += counts.requests;
+        sVertexHashOwnerBucket.resolved += counts.resolved;
+        sVertexHashOwnerBucket.stockWarm += counts.stockWarm;
+        sVertexHashOwnerBucket.fallbacks += counts.fallbacks;
+        sVertexHashOwnerBucket.publications += counts.publications;
+        sVertexHashOwnerBucket.resolvedAudited += counts.resolvedAudited;
+    }
+#endif
+#endif
     mFrameTiming.frames++;
     mFrameTiming.frameMs += sinceLastRunMs;
     mFrameTiming.maxFrameMs = std::max(mFrameTiming.maxFrameMs, sinceLastRunMs);
     mFrameTiming.drawMs += renderMs;
     if (now - mFrameTiming.since >= std::chrono::seconds(5)) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        PhaseWitnessMarkSlot(PhaseTimingBucket, mFrameTiming.frames, mFrameTiming.tris);
+#endif
         const double n = mFrameTiming.frames;
         const double other =
             (mFrameTiming.frameMs - mFrameTiming.drawMs - mFrameTiming.presentMs - mFrameTiming.waitMs) / n;
@@ -6839,6 +9339,106 @@ void Interpreter::ReportSpike(double sinceLastRunMs, double renderMs) {
                     mFrameTiming.frames, mFrameTiming.frameMs / n, mFrameTiming.maxFrameMs, mFrameTiming.drawMs / n,
                     mFrameTiming.presentMs / n, mFrameTiming.waitMs / n, other, mFrameTiming.draws / n,
                     mFrameTiming.tris / n, mWapi->GetTargetFps());
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        if (sFast3dHashListOwners) {
+            const auto& counts = sHashListOwnerBucket;
+            SPDLOG_WARN("Render96 hashed list owners: {} requests in {} frames, {} reused, {} stock, {} fallbacks, "
+                        "{} publications, {} audited",
+                        counts.requests, mFrameTiming.frames, counts.reused, counts.stockWarm, counts.fallbacks,
+                        counts.publications, counts.audited);
+            if (sFast3dHashListOwners->resolveRequests) {
+                SPDLOG_WARN("Fast3D resolved hash requests: {} direct owner hits in {} frames, {} audited, "
+                            "{} material requests, {} empty-material skips",
+                            counts.resolved, mFrameTiming.frames, counts.resolvedAudited, counts.materialRequests,
+                            counts.emptyMaterialSkips);
+            }
+        }
+        sHashListOwnerBucket = {};
+#ifdef GHOSTSHIP_RENDER96_LAZY_VERTICES
+        if (sFast3dVertexHashOwners) {
+            const auto& counts = sVertexHashOwnerBucket;
+            SPDLOG_WARN("Render96 resolved vertex requests: {} requests in {} frames, {} direct hits, {} stock, "
+                        "{} fallbacks, {} publications, {} audited",
+                        counts.requests, mFrameTiming.frames, counts.resolved, counts.stockWarm, counts.fallbacks,
+                        counts.publications, counts.resolvedAudited);
+        }
+        sVertexHashOwnerBucket = {};
+#endif
+        ReportMaterialSelection("Render96 material texture owners", sMaterialTextureOwners, mFrameTiming.frames);
+        ReportMaterialSelection("Render96 material light owners", sMaterialLightOwners, mFrameTiming.frames);
+#ifndef USE_GBI_TRACE
+        if (sShortStepEnabled) {
+            SPDLOG_WARN("Fast3D short steps: {} dispatched in {} frames", sShortStepDispatches, mFrameTiming.frames);
+        }
+        sShortStepDispatches = 0;
+        if (sCommandInterpreterBorrowEnabled) {
+            SPDLOG_WARN("Fast3D command interpreter borrow: {} admitted in {} frames, {} audited reads",
+                        sCommandInterpreterAdmissions, mFrameTiming.frames, sCommandInterpreterAuditedReads);
+        }
+        sCommandInterpreterAdmissions = sCommandInterpreterAuditedReads = 0;
+#endif
+#endif
+#if defined(GHOSTSHIP_RENDER96_LAZY_VERTICES) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        if (sRender96PreparedInputs) {
+            SPDLOG_WARN("Render96 prepared slices: {} hits in {} frames",
+                        sRender96PreparedBucketHits, mFrameTiming.frames);
+            SPDLOG_WARN("Render96 sealed vertex leases: {} in {} frames",
+                        sRender96PreparedBucketLeases, mFrameTiming.frames);
+            if (sRender96PreparedFirstBatches) {
+                SPDLOG_WARN("Render96 first batches: {} hits in {} frames",
+                            sRender96FirstBatchBucketHits, mFrameTiming.frames);
+            }
+            if (sRender96PreparedTails) {
+                SPDLOG_WARN("Render96 leaf tails: {} hits in {} frames, {} middle triangles",
+                            sRender96TailBucketHits, mFrameTiming.frames, sRender96TailBucketTriangles);
+            }
+            sRender96PreparedBucketHits = 0;
+            sRender96PreparedBucketLeases = 0;
+            sRender96FirstBatchBucketHits = 0;
+            sRender96TailBucketHits = 0;
+            sRender96TailBucketTriangles = 0;
+#ifndef USE_GBI_TRACE
+            if (sRender96WholeEnabled) {
+                const auto& whole = sRender96WholeBucket;
+                SPDLOG_WARN("Render96 whole leaves: {} replays in {} frames, {} capacity draws, {} TRI2 commands, "
+                            "{} vertex loads, {} builds",
+                            whole.leaves, mFrameTiming.frames, whole.fullDraws, whole.tri2,
+                            whole.loads, whole.builds);
+                sRender96WholeBucket = {};
+                if (sRender96WholeUnshaded) {
+                    const auto& signpost = sRender96UnshadedWholeBucket;
+                    SPDLOG_WARN("Render96 unshaded signpost leaves: {} replays in {} frames, {} capacity draws, "
+                                "{} TRI2 commands, {} vertex loads, {} builds",
+                                signpost.leaves, mFrameTiming.frames, signpost.fullDraws, signpost.tri2,
+                                signpost.loads, signpost.builds);
+                    sRender96UnshadedWholeBucket = {};
+                }
+                if (sRender96WholeTexgenEnabled) {
+                    const auto& texgen = sRender96TexgenWholeBucket;
+                    SPDLOG_WARN("Render96 standard texgen leaves: {} replays in {} frames, {} capacity draws, "
+                                "{} TRI2 commands, {} vertex loads, {} builds",
+                                texgen.leaves, mFrameTiming.frames, texgen.fullDraws, texgen.tri2,
+                                texgen.loads, texgen.builds);
+                    SPDLOG_WARN("Render96 whole texgen: {} completed leaves in {} frames",
+                                sRender96TexgenReturns, mFrameTiming.frames);
+                    sRender96TexgenWholeBucket = {};
+                    sRender96TexgenReturns = 0;
+                }
+            }
+#endif
+        }
+#endif
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        if (mFrameTiming.unmappedAltTextures > 0) {
+            SPDLOG_WARN("Fast3D absent alternate textures: {} worker calls skipped in {} frames",
+                        mFrameTiming.unmappedAltTextures, mFrameTiming.frames);
+        }
+#endif
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        if (mAdjacentTriangles.enabled) {
+            static_cast<GfxRenderingAPIDeko3d*>(mRapi)->ReportPreparedVertexAtlas(mFrameTiming.frames);
+        }
+#endif
         mFrameTiming = {};
         mFrameTiming.since = now;
     }
@@ -6847,10 +9447,19 @@ void Interpreter::ReportSpike(double sinceLastRunMs, double renderMs) {
 void Interpreter::EndFrame() {
     const auto t0 = std::chrono::steady_clock::now();
     mRapi->EndFrame();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseBackendEndReturned, 0, 0);
+#endif
     mWapi->SwapBuffersBegin();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseSwapBeginReturned, 0, 0);
+#endif
     mRapi->FinishRender();
     const auto t1 = std::chrono::steady_clock::now();
     mWapi->SwapBuffersEnd();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseSwapEndReturned, 0, 0);
+#endif
     const auto t2 = std::chrono::steady_clock::now();
     mFrameTiming.presentMs += std::chrono::duration<double, std::milli>(t1 - t0).count();
     mFrameTiming.waitMs += std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -6943,7 +9552,8 @@ void Interpreter::AdjustPixelDepthCoordinates(float& x, float& y) {
     x = x * RATIO_X(mActiveFrameBuffer, mCurDimensions) -
         (mNativeDimensions.width * RATIO_X(mActiveFrameBuffer, mCurDimensions) - mCurDimensions.width) / 2;
     y *= RATIO_Y(mActiveFrameBuffer, mCurDimensions);
-    if (!mRendersToFb || (mMsaaLevel > 1 && mCurDimensions.width == mGameWindowViewport.width &&
+    if (!mRendersToFb || (!mCrtFilterActive && mMsaaLevel > 1 &&
+                          mCurDimensions.width == mGameWindowViewport.width &&
                           mCurDimensions.height == mGameWindowViewport.height)) {
         x += mGameWindowViewport.x;
         y += mGfxCurrentWindowDimensions.height - (mGameWindowViewport.y + mGameWindowViewport.height);
@@ -7044,7 +9654,11 @@ void Interpreter::SetResolutionMultiplier(float multiplier) {
 }
 
 void Interpreter::SetMsaaLevel(uint32_t level) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    mMsaaLevel = 1;
+#else
     mMsaaLevel = level;
+#endif
 }
 
 void Interpreter::GetCurDimensions(uint32_t* width, uint32_t* height) {

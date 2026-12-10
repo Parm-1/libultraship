@@ -8,6 +8,9 @@
 #include <cstddef>
 #include <vector>
 #include <stack>
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+#include <deque>
+#endif
 #include <array>
 #include <mutex>
 #include <string>
@@ -18,7 +21,7 @@
 #include <chrono>
 
 #include "fast/lus_gbi.h"
-#include "fast/types.h"
+#include "fast/interpolation_replacements.h"
 #include "fast/ucodehandlers.h"
 #include "backends/gfx_rendering_api.h"
 #include <prism/processor.h>
@@ -110,7 +113,6 @@ enum class ShaderOpts {
 struct ColorCombinerKey {
     uint64_t combine_mode;
     uint64_t options;
-    uint64_t shader_id;
 
 #ifdef __cplusplus
     auto operator<=>(const ColorCombinerKey&) const = default;
@@ -160,6 +162,7 @@ void gfx_cc_get_features(uint64_t shader_id0, uint64_t shader_id1, struct CCFeat
 union Gfx;
 
 namespace Fast {
+struct TextureSplitCall;
 
 class GfxRenderingAPI;
 class GfxWindowBackend;
@@ -178,7 +181,56 @@ constexpr int16_t ShaderIdUnmask(uint64_t id) {
 
 struct GfxExecStack {
     // This is a dlist stack used to handle dlist calls.
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    class CommandStack {
+      public:
+        bool empty() const {
+            return mInlineDepth == 0;
+        }
+
+        std::size_t size() const {
+            if (mInlineDepth == InlineCapacity) [[unlikely]] {
+                return mInlineDepth + mSpill.size();
+            }
+            return mInlineDepth;
+        }
+
+        F3DGfx*& top() {
+            if (mInlineDepth == InlineCapacity && !mSpill.empty()) [[unlikely]] {
+                return mSpill.back();
+            }
+            return mInline[mInlineDepth - 1];
+        }
+
+        void push(F3DGfx* command) {
+            if (mInlineDepth < InlineCapacity) [[likely]] {
+                mInline[mInlineDepth++] = command;
+                return;
+            }
+            mSpill.push_back(command);
+        }
+
+        void pop() {
+            if (mInlineDepth == InlineCapacity && !mSpill.empty()) [[unlikely]] {
+                mSpill.pop_back();
+                return;
+            }
+            --mInlineDepth;
+        }
+
+      private:
+        static constexpr std::size_t InlineCapacity = 32;
+        std::size_t mInlineDepth = 0;
+        std::array<F3DGfx*, InlineCapacity> mInline{};
+        // Step holds a reference to its caller slot across display-list pushes.
+        // A deque keeps existing overflow slots stable when a callee is pushed.
+        std::deque<F3DGfx*> mSpill;
+    };
+
+    CommandStack cmd_stack{};
+#else
     std::stack<F3DGfx*> cmd_stack = {};
+#endif
     // This is also a dlist stack but a std::vector is used to make it possible
     // to iterate on the elements.
     // The purpose of this is to identify an instruction at a poin in time
@@ -415,7 +467,11 @@ struct ColorCombiner {
     bool usedTextures[2];
     // Combiner reads the per-vertex shade color (mapped to SHADER_INPUT_7)
     bool usedShade;
-    struct ShaderProgram* prg[16];
+    struct ShaderVariant {
+        struct ShaderProgram* program;
+        bool usedTextures[2];
+    };
+    ShaderVariant variants[16];
     // Which RDP register feeds each constant input slot ([0] = color, [1] = alpha).
     // Slots are limited to SHADER_INPUT_1..6; consumed by FillCombinerUniforms.
     uint8_t shader_input_mapping[2][7];
@@ -463,8 +519,8 @@ class Interpreter {
     GfxRenderingAPI* GetCurrentRenderingAPI();
     void StartFrame();
     void RunGuiOnly();
-    void Run(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtx_replacements,
-             const std::unordered_map<Gfx*, Gfx*>& dl_replacements);
+    void Run(Gfx* commands, const MatrixReplacements& mtx_replacements,
+             const DisplayListReplacements& dl_replacements);
     void EndFrame();
     void HandleWindowEvents();
     bool IsFrameReady();
@@ -578,6 +634,45 @@ class Interpreter {
     void GfxSpVertex(size_t numVertices, size_t destIndex, const F3DVtx* vertices);
     void GfxSpModifyVertex(uint16_t vtxIdx, uint8_t where, uint32_t val);
     void GfxSpTri1(uint8_t vtx1Idx, uint8_t vtx2Idx, uint8_t vtx3Idx, bool isRect);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    struct DeferredVertexSpan {
+        size_t wordOffset;
+        std::shared_ptr<const std::vector<float>> payload;
+        bool prepared = false;
+    };
+#endif
+    struct TrianglePacking {
+        bool usedTextures[2]{};
+        bool normalsInShade = false;
+        bool usedShade = false;
+        bool useAlpha = false;
+    };
+    struct TriangleSetup {
+        TrianglePacking packing;
+        bool shouldAppend = false;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        bool canReuse = false;
+#if !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+        bool standardTexgenLighting = false;
+#endif
+#endif
+    };
+    TriangleSetup PrepareTriangle(bool isRect);
+    void AppendTriangle(LoadedVertex* const vertices[3], const TrianglePacking& packing, bool clipLatched = false);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    void Step(bool debuggerActive);
+#if !defined(GHOSTSHIP_SWITCH_TRACE) && !defined(USE_GBI_TRACE)
+    [[gnu::noinline]] void StepFull(bool debuggerActive);
+#endif
+    struct AdjacentTriangleRun {
+        uintptr_t previous = 0;
+        bool enabled = false;
+        bool active = false;
+        bool seeded = false;
+        TrianglePacking packing;
+    } mAdjacentTriangles{};
+#endif
+
     void GfxSpGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpExtraGeometryMode(uint32_t clear, uint32_t set);
     void GfxSpMovememF3dex2(uint8_t index, uint8_t offset, const void* data);
@@ -649,6 +744,14 @@ class Interpreter {
     // Last lighting/texgen uniforms handed to the backend; a change mid-batch
     // forces a flush so queued triangles keep their values.
     LightingUniforms mLatchedLighting{};
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // The interpreter and backend still have the current directional light block.
+    bool mDirectionalLightingValid = false;
+#ifndef GHOSTSHIP_SWITCH_TRACE
+    bool mLightingPrefixEnabled = false;
+    bool mLightingPrefixSynchronized = false;
+#endif
+#endif
     // Per-draw vertex-pipeline constants (UV transform, clamp bounds, fog factor
     // source), latched in GfxSpTri1 with the same flush-on-change rule and copied
     // into the combiner uniforms at flush time.
@@ -719,6 +822,10 @@ class Interpreter {
     float* mBufVbo; // 3 vertices in a triangle and 32 floats per vtx
     size_t mBufVboLen{};
     size_t mBufVboNumTris{};
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    std::vector<DeferredVertexSpan> mDeferredVertices;
+    bool mDeferVertexCopies = false;
+#endif
     GfxWindowBackend* mWapi = nullptr;
     GfxRenderingAPI* mRapi = nullptr;
     std::shared_ptr<GfxDebugger> mGfxDebugger;
@@ -730,6 +837,7 @@ class Interpreter {
 
     bool mFbActive{};
     bool mRendersToFb{}; // game_renders_to_framebuffer;
+    bool mCrtFilterActive{};
     std::map<int, FBInfo>::iterator mActiveFrameBuffer;
     std::map<int, FBInfo> mFrameBuffers;
 
@@ -741,8 +849,8 @@ class Interpreter {
     std::map<std::string, MaskedTextureEntry, std::less<>> mMaskedTextures;
     std::unordered_map<uintptr_t, int> mFbTextures; // CPU addr -> GPU FB id
 
-    const std::unordered_map<Mtx*, MtxF>* mCurMtxReplacements;
-    const std::unordered_map<Gfx*, Gfx*>* mCurDlReplacements;
+    const MatrixReplacements* mCurMtxReplacements = nullptr;
+    const DisplayListReplacements* mCurDlReplacements = nullptr;
     bool mMarkerOn; // This was originally a debug feature. Now it seems to control s2dex?
     // Registered custom shader templates (id -> o2r path). Paths are owned
     // copies: ids live in compiled-pipeline cache keys for the whole session.
@@ -820,6 +928,9 @@ class Interpreter {
         double waitMs = 0;
         uint64_t draws = 0;
         uint64_t tris = 0;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        uint64_t unmappedAltTextures = 0;
+#endif
         std::chrono::steady_clock::time_point since{};
     } mFrameTiming;
     bool mAllowReplacementDefer = false; // set by the draw path only for non-indexed bases
@@ -845,7 +956,8 @@ class Interpreter {
     // Returns the texture resource to draw with: the resolved HD if its async load is ready,
     // otherwise the vanilla fallback (kicking the async load on first reference). Falls back
     // to a plain cached load when async is disabled or alt assets are off.
-    std::shared_ptr<Ship::IResource> AcquireDrawTexture(const char* name);
+    std::shared_ptr<Ship::IResource> AcquireDrawTexture(const char* name, uint64_t materialHash = 0,
+                                                      TextureSplitCall* split = nullptr);
 };
 
 void gfx_set_target_ucode(UcodeHandlers ucode);

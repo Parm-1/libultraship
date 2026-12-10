@@ -21,6 +21,10 @@
 #include "ship/window/gui/resource/GuiTextureFactory.h"
 #include "ship/window/gui/resource/GuiTexture.h"
 
+#ifdef __SWITCH__
+#include "ship/port/switch/SwitchImpl.h"
+#endif
+
 namespace Ship {
 #define TOGGLE_BTN ImGuiKey_F1
 #define TOGGLE_PAD_BTN ImGuiKey_GamepadBack
@@ -120,6 +124,11 @@ void Gui::OnInit(const nlohmann::json& initArgs) {
     mImGuiIo->Fonts->AddFontFromMemoryCompressedBase85TTF(fontawesome_compressed_data_base85, iconFontSize,
                                                           &iconsConfig, sIconsRanges);
 
+#ifdef __SWITCH__
+    Ship::Switch::CreateKeyboard();
+    Ship::Switch::ImGuiSetupFont(mImGuiIo->Fonts);
+#endif
+
 #if defined(__ANDROID__)
     // Scale everything by 2 for Android
     ImGui::GetStyle().ScaleAllSizes(2.0f);
@@ -155,6 +164,9 @@ void Gui::OnInit(const nlohmann::json& initArgs) {
         static_cast<uint32_t>(RESOURCE_TYPE_GUI_TEXTURE), 0);
 
     ImGuiWMInit();
+#ifdef __SWITCH__
+    ImGui::GetStyle().ScaleAllSizes(2);
+#endif
     ImGuiBackendInit();
 }
 
@@ -421,6 +433,9 @@ void Gui::SetMenu(std::shared_ptr<GuiWindow> menu) {
     mMenu = menu;
 
     if (GetMenu()) {
+        if (GetMenu()->GetContext() == nullptr) {
+            GetMenu()->SetContext(GetContext());
+        }
         GetMenu()->Init();
     }
 }

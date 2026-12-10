@@ -12,6 +12,9 @@
 #include "ship/controller/controldeck/ControlDeck.h"
 #include "ship/window/FileDrop.h"
 #include "fast/backends/gfx_sdl.h"
+#ifdef GHOSTSHIP_SWITCH_TRACE
+#include "fast/switch_trace.h"
+#endif
 #include "fast/backends/gfx_sdl_scancodes.h"
 
 #ifdef __OpenBSD__
@@ -31,6 +34,15 @@
 #endif
 #include "fast/backends/gfx_metal.h"
 #include "ship/utils/macUtils.h"
+#elif __SWITCH__
+#include <SDL2/SDL.h>
+#include <switch.h>
+#include <glad/glad.h>
+#include "ship/port/switch/SwitchImpl.h"
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+// The pinned Switch SDL archive exports this input-window geometry helper.
+extern "C" int SDL_SendWindowEvent(SDL_Window* window, Uint8 event, int data1, int data2);
+#endif
 #else
 #include <SDL2/SDL.h>
 #ifdef ENABLE_VULKAN
@@ -75,6 +87,10 @@ GfxWindowBackendSDL2::~GfxWindowBackendSDL2() {
 }
 
 void GfxWindowBackendSDL2::SetFullscreenImpl(bool on, bool call_callback) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    mFullScreen = true;
+    return;
+#endif
     if (mFullScreen == on) {
         return;
     }
@@ -152,7 +168,7 @@ void GfxWindowBackendSDL2::SetFullscreenImpl(bool on, bool call_callback) {
 void GfxWindowBackendSDL2::GetActiveWindowRefreshRate(uint32_t* refresh_rate) {
     int display_in_use = SDL_GetWindowDisplayIndex(mWnd);
 
-    SDL_DisplayMode mode;
+    SDL_DisplayMode mode{};
     SDL_GetCurrentDisplayMode(display_in_use, &mode);
     *refresh_rate = mode.refresh_rate != 0 ? mode.refresh_rate : 60;
 }
@@ -224,6 +240,7 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
     bool use_opengl = !use_vulkan;
 #endif
 
+#ifndef GHOSTSHIP_SWITCH_DEKO3D
     if (use_opengl) {
         SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
         SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
@@ -241,6 +258,12 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#elif defined(__SWITCH__)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+#endif
+
 #endif
 
 #ifdef _WIN32
@@ -264,12 +287,22 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
     char title[512];
     int len = snprintf(title, sizeof(title), "%s (%s)", gameName, gfxApiName);
 
-#if defined(__IOS__) || defined(__ANDROID__)
+#ifdef __SWITCH__
+    // For Switch we need to set the window width before creating the window
+    Ship::Switch::GetDisplaySize(&mWindowWidth, &mWindowHeight);
+#endif
+
+#if defined(GHOSTSHIP_SWITCH_DEKO3D)
+    // SWITCH_PumpEvents only reconfigures EGL on dock events for resizable windows.
+    // The native swapchain observes the applet mode and owns these changes.
+    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_BORDERLESS;
+#elif defined(__IOS__) || defined(__ANDROID__)
     Uint32 flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI;
 #else
     Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
 #endif
 
+#ifndef GHOSTSHIP_SWITCH_DEKO3D
     if (use_opengl) {
         flags = flags | SDL_WINDOW_OPENGL;
     } else if (use_vulkan) {
@@ -277,6 +310,8 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
     } else {
         flags = flags | SDL_WINDOW_METAL;
     }
+
+#endif
 
 #ifdef __EMSCRIPTEN__
     double canvasW = 0.0, canvasH = 0.0;
@@ -287,6 +322,13 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
     }
 #endif
     mWnd = SDL_CreateWindow(title, posX, posY, mWindowWidth, mWindowHeight, flags);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    if (!mWnd) {
+        Ship::Switch::ShowErrorApplet("Ghostship could not initialize the Switch video window: %s", SDL_GetError());
+        std::exit(EXIT_FAILURE);
+    }
+    mFullScreen = true;
+#endif
 #ifdef __EMSCRIPTEN__
     em_ui_callback_func onCanvasResize = [](int, const EmscriptenUiEvent*, void* userData) -> EM_BOOL {
         auto backend = static_cast<GfxWindowBackendSDL2*>(userData);
@@ -318,23 +360,38 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
         posY = 100;
     }
 
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    window_impl.Deko3d = { mWnd };
+#else
     if (use_opengl) {
 #ifdef __EMSCRIPTEN__
         // Browser: window geometry is CSS points; the canvas backing store is scaled by the device pixel ratio.
         SDL_GetWindowSize(mWnd, &mWindowWidth, &mWindowHeight);
-#else
+#elif !defined(__SWITCH__)
         SDL_GL_GetDrawableSize(mWnd, &mWindowWidth, &mWindowHeight);
 #endif
 
+#ifndef __SWITCH__
         if (startFullScreen) {
             SetFullscreenImpl(true, false);
         }
+#endif
 
         mCtx = SDL_GL_CreateContext(mWnd);
 
+#ifdef __SWITCH__
+        if (!mCtx || SDL_GL_MakeCurrent(mWnd, mCtx) != 0) {
+            Ship::Switch::ShowErrorApplet("Ghostship could not initialize an OpenGL context: %s", SDL_GetError());
+            exit(EXIT_FAILURE);
+        }
+        if (!gladLoadGLLoader(SDL_GL_GetProcAddress)) {
+            Ship::Switch::ShowErrorApplet("Ghostship could not load the Switch OpenGL entry points.");
+            exit(EXIT_FAILURE);
+        }
+#else
         SDL_GL_MakeCurrent(mWnd, mCtx);
+#endif
         SDL_GL_SetSwapInterval(mVsyncEnabled ? 1 : 0);
-
         window_impl.Opengl = { mWnd, mCtx };
     } else if (use_vulkan) {
 #ifdef ENABLE_VULKAN
@@ -368,6 +425,7 @@ void GfxWindowBackendSDL2::Init(const char* gameName, const char* gfxApiName, bo
 #endif
         window_impl.Metal = { mWnd, mRenderer };
     }
+#endif
 
     if (mFast3dGui) {
         mFast3dGui->Init(window_impl);
@@ -457,7 +515,14 @@ void GfxWindowBackendSDL2::SetMouseCallbacks(bool (*onMouseButtonDown)(int btn),
 }
 
 void GfxWindowBackendSDL2::GetDimensions(uint32_t* width, uint32_t* height, int32_t* posX, int32_t* posY) {
-#if defined(__APPLE__) && defined(__IOS__)
+#if defined(GHOSTSHIP_SWITCH_DEKO3D)
+    // HandleEvents samples the mode before GUI layout and rendering.
+    *width = mWindowWidth;
+    *height = mWindowHeight;
+    *posX = 0;
+    *posY = 0;
+    return;
+#elif defined(__APPLE__) && defined(__IOS__)
     if (mRenderer != nullptr) {
         // Metal: drawable pixels, not window points.
         SDL_GetRendererOutputSize(mRenderer, static_cast<int*>((void*)width), static_cast<int*>((void*)height));
@@ -475,6 +540,10 @@ void GfxWindowBackendSDL2::GetDimensions(uint32_t* width, uint32_t* height, int3
 }
 
 void GfxWindowBackendSDL2::SetDimensions(uint32_t width, uint32_t height, int32_t posX, int32_t posY) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // On Switch only the operation mode can change the native window size.
+    return;
+#endif
     mWindowWidth = width;
     mWindowHeight = height;
     if (mWnd) {
@@ -574,7 +643,9 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
         case SDL_WINDOWEVENT:
             switch (event.window.event) {
                 case SDL_WINDOWEVENT_SIZE_CHANGED:
-#if defined(__APPLE__) && defined(__IOS__)
+#ifdef __SWITCH__
+                    Ship::Switch::GetDisplaySize(&mWindowWidth, &mWindowHeight);
+#elif defined(__APPLE__) && defined(__IOS__)
                     if (mRenderer != nullptr) {
                         // Metal: drawable pixels, not window points.
                         SDL_GetRendererOutputSize(mRenderer, &mWindowWidth, &mWindowHeight);
@@ -610,6 +681,17 @@ void GfxWindowBackendSDL2::HandleSingleEvent(SDL_Event& event) {
 void GfxWindowBackendSDL2::HandleEvents() {
     SDL_Event event;
     SDL_PumpEvents();
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    int width, height;
+    Ship::Switch::GetDisplaySize(&width, &height);
+    if (width != mWindowWidth || height != mWindowHeight) {
+        mWindowWidth = width;
+        mWindowHeight = height;
+        // Update SDL's logical geometry for its normalized touch-to-mouse
+        // conversion while deko3d updates NWindow natively.
+        SDL_SendWindowEvent(mWnd, SDL_WINDOWEVENT_RESIZED, width, height);
+    }
+#endif
     while (SDL_PeepEvents(&event, 1, SDL_GETEVENT, SDL_FIRSTEVENT, SDL_CONTROLLERDEVICEADDED - 1) > 0) {
         HandleSingleEvent(event);
     }
@@ -642,6 +724,13 @@ void GfxWindowBackendSDL2::HandleEvents() {
 }
 
 bool GfxWindowBackendSDL2::IsFrameReady() {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // Keep pumping SDL/applet events without acquiring a background display buffer.
+    if (appletGetFocusState() != AppletFocusState_InFocus) {
+        svcSleepThread(16666667);
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -710,7 +799,18 @@ void GfxWindowBackendSDL2::SyncFramerateWithTime() const {
 
 void GfxWindowBackendSDL2::SwapBuffersBegin() {
     bool nextVsyncEnabled = mConsoleVariable->GetInteger(CVAR_VSYNC_ENABLED, 1);
-
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    uint32_t refreshRate;
+    GetActiveWindowRefreshRate(&refreshRate);
+    // Swapchain acquire already applies backpressure at the display rate.
+    // Apply a software limiter only for manually selected slower rates or vsync off.
+    if (!nextVsyncEnabled || mTargetFps < refreshRate) {
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        const SwitchTraceSpan pacing("pacing_begin", "pacing_end");
+#endif
+        SyncFramerateWithTime();
+    }
+#else
     if (mVsyncEnabled != nextVsyncEnabled) {
         mVsyncEnabled = nextVsyncEnabled;
         if (mCtx != nullptr) {
@@ -723,6 +823,7 @@ void GfxWindowBackendSDL2::SwapBuffersBegin() {
 
     SyncFramerateWithTime();
     SDL_GL_SwapWindow(mWnd);
+#endif
 }
 
 void GfxWindowBackendSDL2::SwapBuffersEnd() {
@@ -753,7 +854,11 @@ bool GfxWindowBackendSDL2::CanDisableVsync() {
 }
 
 bool GfxWindowBackendSDL2::IsRunning() {
+#ifdef __SWITCH__
+    return mIsRunning && Ship::Switch::IsRunning();
+#else
     return mIsRunning;
+#endif
 }
 
 void GfxWindowBackendSDL2::Destroy() {
@@ -764,6 +869,9 @@ void GfxWindowBackendSDL2::Destroy() {
     if (mCtx != nullptr) {
         SDL_GL_DeleteContext(mCtx);
     }
+#ifdef __SWITCH__
+    Ship::Switch::Exit();
+#endif
     SDL_DestroyWindow(mWnd);
     SDL_Quit();
 }

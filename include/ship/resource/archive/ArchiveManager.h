@@ -66,6 +66,10 @@ class ArchiveManager : public Component {
      */
     void Init(const std::vector<std::string>& archivePaths, const std::unordered_set<uint32_t>& validGameVersions);
     ~ArchiveManager();
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // As with HashToString(), archive changes must serialize with Fast3D readers.
+    uint64_t GetMappingRevision() const { return mMappingRevision; }
+#endif
 
     /**
      * @brief Opens and adds an archive by filesystem path.
@@ -227,6 +231,9 @@ class ArchiveManager : public Component {
     std::vector<uint32_t> mGameVersions;
     std::unordered_set<uint32_t> mValidGameVersions;
     std::unordered_map<uint64_t, std::string> mHashes;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    uint64_t mMappingRevision = 1;
+#endif
     std::unordered_set<std::string> mDirectories;
     std::unordered_map<uint64_t, std::shared_ptr<Archive>> mFileToArchive;
     std::shared_ptr<ResourceManager> mResourceManager;

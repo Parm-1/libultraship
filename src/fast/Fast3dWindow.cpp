@@ -1,4 +1,5 @@
 #include "fast/Fast3dWindow.h"
+#include "fast/current_phase_witness.h"
 
 #include <thread>
 #include <chrono>
@@ -10,6 +11,9 @@
 #include "ship/window/FileDrop.h"
 #include "ship/resource/ResourceManager.h"
 #include "fast/interpreter.h"
+#ifdef GHOSTSHIP_SWITCH_TRACE
+#include "fast/switch_trace.h"
+#endif
 #include "fast/backends/gfx_sdl.h"
 #include "fast/backends/gfx_dxgi.h"
 #include "fast/backends/gfx_uwp.h"
@@ -21,6 +25,10 @@
 #include "fast/backends/gfx_window_manager_api.h"
 
 #include "fast/Fast3dGui.h"
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+#include "fast/backends/gfx_deko3d.h"
+#include "ship/port/switch/SwitchImpl.h"
+#endif
 #include "libultraship/window/gui/GfxDebuggerWindow.h"
 
 #include <fstream>
@@ -59,7 +67,9 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Gui> gui, std::shared_ptr<FastM
         AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_VULKAN);
     }
 #endif
-#ifdef ENABLE_OPENGL
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_DEKO3D);
+#elif defined(ENABLE_OPENGL)
     AddAvailableWindowBackend(WindowBackend::FAST3D_SDL_OPENGL);
 #endif
 #ifdef ENABLE_VULKAN
@@ -93,10 +103,24 @@ Fast3dWindow::Fast3dWindow(std::shared_ptr<Ship::Config> config,
 
 Fast3dWindow::~Fast3dWindow() {
     SPDLOG_DEBUG("destruct fast3dwindow");
-    mInterpreter->Destroy();
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    // The renderer releases the NWindow before SDL destroys its video window.
+    ShutdownNativeRenderer();
+#endif
+    if (mWindowManagerApi) {
+        mInterpreter->Destroy();
+    }
     delete mRenderingApi;
     delete mWindowManagerApi;
 }
+
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+void Fast3dWindow::ShutdownNativeRenderer() {
+    if (mRenderingApi) {
+        static_cast<GfxRenderingAPIDeko3d*>(mRenderingApi)->Shutdown();
+    }
+}
+#endif
 
 void Fast3dWindow::OnInit(const nlohmann::json& initArgs) {
     Window::OnInit(initArgs);
@@ -140,6 +164,13 @@ void Fast3dWindow::OnInit(const nlohmann::json& initArgs) {
     SetFullscreenScancode(GetConfig()->GetInt("Shortcuts.Fullscreen", Ship::KbScancode::LUS_KB_F11));
     SetMouseCaptureScancode(GetConfig()->GetInt("Shortcuts.MouseCapture", Ship::KbScancode::LUS_KB_F2));
 
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+    int displayWidth, displayHeight;
+    Ship::Switch::GetDisplaySize(&displayWidth, &displayHeight);
+    width = displayWidth;
+    height = displayHeight;
+    isFullscreen = true;
+#endif
     InitWindowManager();
     mGfxDebugger = std::make_shared<GfxDebugger>();
     mInterpreter->SetGfxDebugger(mGfxDebugger);
@@ -205,7 +236,15 @@ void Fast3dWindow::InitWindowManager() {
                                         GetContext()->GetChildren().GetFirst<Ship::ResourceManager>());
             break;
 #endif
-#ifdef ENABLE_OPENGL
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            mWindowManagerApi =
+                new GfxWindowBackendSDL2(GetConfig(), GetContext()->GetChildren().GetFirst<Ship::FileDrop>(),
+                                         GetConsoleVariables(), std::dynamic_pointer_cast<Fast3dGui>(GetGui()));
+            mRenderingApi = new GfxRenderingAPIDeko3d(GetConsoleVariables(),
+                                                     GetContext()->GetChildren().GetFirst<Ship::ResourceManager>());
+            break;
+#elif defined(ENABLE_OPENGL)
         case WindowBackend::FAST3D_SDL_OPENGL:
             mWindowManagerApi =
                 new GfxWindowBackendSDL2(GetConfig(), GetContext()->GetChildren().GetFirst<Ship::FileDrop>(),
@@ -266,10 +305,17 @@ bool Fast3dWindow::IsFrameReady() {
     return mWindowManagerApi->IsFrameReady();
 }
 
-bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordered_map<Mtx*, MtxF>& mtxReplacements,
-                                              const std::unordered_map<Gfx*, Gfx*>& dlReplacements) {
+bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const MatrixReplacements& mtxReplacements,
+                                              const DisplayListReplacements& dlReplacements) {
     // Skip dropped frames
     if (!IsFrameReady()) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        PhaseWitnessMarkSlot(PhaseNotReady, 0, 0);
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        SwitchTraceEvent("frame_skip", 1, 0, 0);
+        SwitchTraceFrameEnd();
+#endif
         return false;
     }
 
@@ -279,23 +325,62 @@ bool Fast3dWindow::DrawAndRunGraphicsCommands(Gfx* commands, const std::unordere
     // looks like the game lagging in the background. Game logic has already run for
     // this tick; we just don't draw. Yield briefly so the loop doesn't busy-spin.
     if (!mWindowManagerApi->IsWindowVisible()) {
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+        PhaseWitnessMarkSlot(PhaseHidden, 0, 0);
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+        SwitchTraceEvent("frame_skip", 2, 0, 0);
+        SwitchTraceFrameEnd();
+#endif
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
         return false;
     }
 
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    SwitchTraceFrameBegin();
+#endif
     auto gui = GetGui();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseBeforeGui, 0, 0);
+#endif
     // Setup mouse state manager
     GetMouseStateManager()->StartFrame();
     // Setup of the backend frames and draw initial Window and GUI menus
     gui->StartDraw();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseBeforeStartFrame, 0, 0);
+#endif
     // Setup game framebuffers to match available window space
     mInterpreter->StartFrame();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseBeforeRun, 0, 0);
+#endif
     // Execute the games gfx commands
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    {
+        const SwitchTraceSpan fast3d("fast3d_begin", "fast3d_end");
+        mInterpreter->Run(commands, mtxReplacements, dlReplacements);
+    }
+    SwitchTraceMarker();
+#else
     mInterpreter->Run(commands, mtxReplacements, dlReplacements);
+#endif
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseAfterRun, 0, 0);
+#endif
     // Renders the game frame buffer to the final window and finishes the GUI
     gui->EndDraw();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseAfterGui, 0, 0);
+#endif
     // Finalize swap buffers
     mInterpreter->EndFrame();
+#if defined(GHOSTSHIP_SWITCH_DEKO3D) && !defined(GHOSTSHIP_SWITCH_TRACE)
+    PhaseWitnessMarkSlot(PhaseAfterEndFrame, 0, 0);
+#endif
+#ifdef GHOSTSHIP_SWITCH_TRACE
+    SwitchTraceFrameEnd();
+#endif
 
     return true;
 }
@@ -381,7 +466,7 @@ uint32_t Fast3dWindow::GetCurrentRefreshRate() {
 }
 
 bool Fast3dWindow::SupportsWindowedFullscreen() {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__SWITCH__)
     return false;
 #endif
 
@@ -515,6 +600,8 @@ std::string Fast3dWindow::GetWindowBackendName() {
 #ifdef __APPLE__
         case WindowBackend::FAST3D_SDL_METAL:
             return "Metal";
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            return "deko3d";
 #endif
 #ifdef ENABLE_VULKAN
         case WindowBackend::FAST3D_SDL_VULKAN:

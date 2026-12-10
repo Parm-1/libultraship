@@ -9,6 +9,10 @@
 #include "ship/config/Config.h"
 #include "ship/resource/ResourceManager.h"
 #include "fast/backends/gfx_metal.h"
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+#include "fast/backends/gfx_deko3d.h"
+#include "ship/port/switch/SwitchImpl.h"
+#endif
 #ifdef ENABLE_VULKAN
 #include "fast/backends/gfx_vulkan.h"
 #endif
@@ -103,7 +107,7 @@ bool Fast3dGui::SupportsViewports() {
     }
 #endif
 
-#if defined(__ANDROID__) || defined(__IOS__)
+#if defined(__ANDROID__) || defined(__IOS__) || defined(GHOSTSHIP_SWITCH_DEKO3D)
     return false;
 #endif
 
@@ -119,6 +123,7 @@ void Fast3dGui::HandleWindowEvents(Fast::WindowEvent event) {
         case WindowBackend::FAST3D_UWP_DX11:
         case WindowBackend::FAST3D_SDL_OPENGL:
         case WindowBackend::FAST3D_SDL_METAL:
+        case WindowBackend::FAST3D_SDL_DEKO3D:
         case WindowBackend::FAST3D_SDL_VULKAN: {
 #ifdef __IOS__
             // SDL reports coordinates in points; ImGui runs in pixels here.
@@ -151,6 +156,8 @@ void Fast3dGui::HandleWindowEvents(Fast::WindowEvent event) {
 #endif
 #if defined(__ANDROID__) || defined(__IOS__)
             Ship::Mobile::ImGuiProcessEvent(ImGui::GetIO().WantTextInput);
+#elif defined(GHOSTSHIP_SWITCH_DEKO3D)
+            Ship::Switch::ImGuiProcessEvent(ImGui::GetIO().WantTextInput);
 #endif
             break;
         }
@@ -177,6 +184,12 @@ void Fast3dGui::ImGuiWMInit() {
             }
             ImGui_ImplSDL2_InitForOpenGL(static_cast<SDL_Window*>(mImpl.Opengl.Window), mImpl.Opengl.Context);
             break;
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+            ImGui_ImplSDL2_InitForOther(static_cast<SDL_Window*>(mImpl.Deko3d.Window));
+            break;
+#endif
 #if __APPLE__
         case WindowBackend::FAST3D_SDL_METAL:
             SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
@@ -218,6 +231,7 @@ void Fast3dGui::ImGuiWMShutdown() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
 #ifdef ENABLE_OPENGL
+        case WindowBackend::FAST3D_SDL_DEKO3D:
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplSDL2_Shutdown();
             break;
@@ -250,6 +264,13 @@ void Fast3dGui::ImGuiWMShutdown() {
 void Fast3dGui::ImGuiBackendInit() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            if (auto interpreter = mInterpreter.lock()) {
+                static_cast<GfxRenderingAPIDeko3d*>(interpreter->GetCurrentRenderingAPI())->ImGuiInit();
+            }
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
 #ifdef __APPLE__
@@ -293,6 +314,13 @@ void Fast3dGui::ImGuiBackendInit() {
 void Fast3dGui::ImGuiBackendShutdown() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            if (auto interpreter = mInterpreter.lock()) {
+                static_cast<GfxRenderingAPIDeko3d*>(interpreter->GetCurrentRenderingAPI())->ImGuiShutdown();
+            }
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplOpenGL3_Shutdown();
@@ -324,6 +352,13 @@ void Fast3dGui::ImGuiBackendShutdown() {
 void Fast3dGui::ImGuiBackendNewFrame() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            if (auto interpreter = mInterpreter.lock()) {
+                static_cast<GfxRenderingAPIDeko3d*>(interpreter->GetCurrentRenderingAPI())->ImGuiNewFrame();
+            }
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplOpenGL3_NewFrame();
@@ -359,6 +394,15 @@ void Fast3dGui::ImGuiBackendNewFrame() {
 void Fast3dGui::ImGuiWMNewFrame() {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D: {
+            ImGui_ImplSDL2_NewFrame();
+            ImGuiIO& io = ImGui::GetIO();
+            io.DisplaySize = ImVec2(window->GetWidth(), window->GetHeight());
+            io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+            break;
+        }
+#endif
         case WindowBackend::FAST3D_UWP_DX11:
         case WindowBackend::FAST3D_SDL_OPENGL:
         case WindowBackend::FAST3D_SDL_METAL:
@@ -399,6 +443,11 @@ void Fast3dGui::ImGuiWMNewFrame() {
 void Fast3dGui::ImGuiRenderDrawData(ImDrawData* data) {
     auto window = mWindow;
     switch (window->GetWindowBackend()) {
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        case WindowBackend::FAST3D_SDL_DEKO3D:
+            static_cast<GfxRenderingAPIDeko3d*>(mInterpreter.lock()->GetCurrentRenderingAPI())->ImGuiRenderDrawData(data);
+            break;
+#endif
 #ifdef ENABLE_OPENGL
         case WindowBackend::FAST3D_SDL_OPENGL:
             ImGui_ImplOpenGL3_RenderDrawData(data);
@@ -584,7 +633,20 @@ void Fast3dGui::DrawGame() {
     uintptr_t fb = mWindow->GetGfxFrameBuffer();
     if (fb) {
         ImGui::SetCursorPos(pos);
-        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
+        ImVec2 uv0(0.0f, 0.0f);
+        ImVec2 uv1(1.0f, 1.0f);
+#ifdef GHOSTSHIP_SWITCH_DEKO3D
+        if (mWindow->GetWindowBackend() == WindowBackend::FAST3D_SDL_DEKO3D) {
+            auto* backend = static_cast<GfxRenderingAPIDeko3d*>(mInterpreter.lock()->GetCurrentRenderingAPI());
+            // Offscreen game targets that use inverted clip Y have the bottom row at texture V=0.
+            if (backend->IsFramebufferTextureFlipped(fb)) {
+                uv0.y = 1.0f;
+                uv1.y = 0.0f;
+            }
+            fb = backend->GetGameImageTextureId(fb);
+        }
+#endif
+        ImGui::Image(reinterpret_cast<ImTextureID>(fb), size, uv0, uv1);
     }
 
     ImGui::End();
