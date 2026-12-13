@@ -49,6 +49,18 @@ bool SDLAudioPlayer::DoInit() {
     return true;
 }
 
+#ifdef __IOS__
+void SDLAudioPlayer::SuspendOutput() {
+    DoClose();
+}
+
+void SDLAudioPlayer::ResumeOutput() {
+    if (mDevice == 0) {
+        Init();
+    }
+}
+#endif
+
 int SDLAudioPlayer::Buffered() {
     return SDL_GetQueuedAudioSize(mDevice) / (sizeof(int16_t) * mNumChannels);
 }

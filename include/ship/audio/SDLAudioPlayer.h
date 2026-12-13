@@ -29,6 +29,13 @@ class SDLAudioPlayer final : public AudioPlayer {
      */
     int Buffered() override;
 
+#ifdef __IOS__
+    // Call on the main thread, between audio frames. Closing the device also
+    // releases SDL's iOS audio session and discards queued PCM.
+    void SuspendOutput();
+    void ResumeOutput();
+#endif
+
   protected:
     /**
      * @brief Opens the SDL audio device with the configured settings.
