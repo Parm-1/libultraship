@@ -196,6 +196,9 @@ bool GfxRenderingAPIMetal::AddCrtGameImage(ImDrawList* list, uintptr_t texture, 
         ImVec2 size;
         bool strong;
     };
+    // Supply normal ImGui geometry even when this is the only visible window.
+    // The Metal ImGui backend allocates its vertex and index buffers before callbacks.
+    list->AddRectFilled(position, ImVec2(position.x + size.x, position.y + size.y), IM_COL32_BLACK);
     Image image{ this, reinterpret_cast<MTL::Texture*>(texture), position, size, preset >= 2 };
     list->AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
         Image image;
