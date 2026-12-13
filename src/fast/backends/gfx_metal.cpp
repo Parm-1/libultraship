@@ -26,6 +26,7 @@
 #define CA_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 #include <Metal/Metal.hpp>
+#include <cstring>
 
 #include <SDL_render.h>
 #include <imgui_impl_metal.h>
@@ -129,6 +130,104 @@ void GfxRenderingAPIMetal::RenderDrawData(ImDrawData* drawData) {
 
     ImGui_ImplMetal_RenderDrawData(drawData, framebuffer.mCommandBuffer, framebuffer.mCommandEncoder);
 }
+
+#ifdef __IOS__
+MTL::RenderPipelineState* GfxRenderingAPIMetal::GetCrtPipeline() {
+    if (mCrtPipelineAttempted) {
+        return mCrtPipeline;
+    }
+    mCrtPipelineAttempted = true;
+    const char* shader = R"(
+#include <metal_stdlib>
+using namespace metal;
+struct Output { float4 position [[position]]; float2 uv; };
+vertex Output crtVertex(uint index [[vertex_id]]) {
+    float2 uv = float2(float(index & 1u), float(index >> 1u));
+    return {float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv};
+}
+fragment float4 crtFragment(Output in [[stage_in]],
+                            texture2d<float> image [[texture(0)]],
+                            constant float4& params [[buffer(0)]]) {
+    constexpr sampler sampleImage(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 p = in.uv * 2.0 - 1.0;
+    float2 curved = p * (1.0 + params.x * p.yx * p.yx);
+    float mask = 1.0 - smoothstep(0.994, 1.0, max(abs(curved.x), abs(curved.y)));
+    float2 uv = curved * 0.5 + 0.5;
+    float phase = uv.y * params.z * 6.2831853;
+    float scanline = 1.0 - params.y * (0.5 + 0.5 * cos(phase));
+    return float4(image.sample(sampleImage, uv).rgb * (mask * scanline), 1.0);
+}
+)";
+    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+    NS::Error* error = nullptr;
+    auto* library = mDevice->newLibrary(NS::String::string(shader, NS::UTF8StringEncoding), nullptr, &error);
+    if (library) {
+        auto* vertex = library->newFunction(NS::String::string("crtVertex", NS::UTF8StringEncoding));
+        auto* fragment = library->newFunction(NS::String::string("crtFragment", NS::UTF8StringEncoding));
+        if (vertex && fragment) {
+            auto* descriptor = MTL::RenderPipelineDescriptor::alloc()->init();
+            descriptor->setVertexFunction(vertex);
+            descriptor->setFragmentFunction(fragment);
+            descriptor->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+            descriptor->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+            mCrtPipeline = mDevice->newRenderPipelineState(descriptor, &error);
+            descriptor->release();
+        }
+        if (vertex) vertex->release();
+        if (fragment) fragment->release();
+        library->release();
+    }
+    if (!mCrtPipeline) {
+        SPDLOG_WARN("CRT filter unavailable: {}", error ? error->localizedDescription()->cString(NS::UTF8StringEncoding) : "missing shader function");
+    }
+    pool->release();
+    return mCrtPipeline;
+}
+
+bool GfxRenderingAPIMetal::AddCrtGameImage(ImDrawList* list, uintptr_t texture, ImVec2 position, ImVec2 size,
+                                           int preset) {
+    if (size.x <= 0 || size.y <= 0 || !GetCrtPipeline()) {
+        return false;
+    }
+    struct Image {
+        GfxRenderingAPIMetal* api;
+        MTL::Texture* texture;
+        ImVec2 position;
+        ImVec2 size;
+        bool strong;
+    };
+    Image image{ this, reinterpret_cast<MTL::Texture*>(texture), position, size, preset >= 2 };
+    list->AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
+        Image image;
+        std::memcpy(&image, cmd->UserCallbackData, sizeof(image));
+        const ImDrawData* draw = ImGui::GetDrawData();
+        const auto scale = draw->FramebufferScale;
+        const auto origin = draw->DisplayPos;
+        const double width = draw->DisplaySize.x * scale.x;
+        const double height = draw->DisplaySize.y * scale.y;
+        const auto clamp = [](double value, double limit) { return std::min(std::max(value, 0.0), limit); };
+        const auto left = static_cast<NS::UInteger>(clamp((cmd->ClipRect.x - origin.x) * scale.x, width));
+        const auto top = static_cast<NS::UInteger>(clamp((cmd->ClipRect.y - origin.y) * scale.y, height));
+        const auto right = static_cast<NS::UInteger>(clamp((cmd->ClipRect.z - origin.x) * scale.x, width));
+        const auto bottom = static_cast<NS::UInteger>(clamp((cmd->ClipRect.w - origin.y) * scale.y, height));
+        if (right <= left || bottom <= top) {
+            return;
+        }
+        auto* encoder = image.api->mFramebuffers[0].mCommandEncoder;
+        const float params[] = { image.strong ? 0.065f : 0.023f, image.strong ? 0.30f : 0.11f,
+                                 std::min(240.0f, image.size.y * scale.y / 4.0f), 0.0f };
+        encoder->setRenderPipelineState(image.api->mCrtPipeline);
+        encoder->setViewport({ (image.position.x - origin.x) * scale.x, (image.position.y - origin.y) * scale.y,
+                               image.size.x * scale.x, image.size.y * scale.y, 0.0, 1.0 });
+        encoder->setScissorRect({ left, top, right - left, bottom - top });
+        encoder->setFragmentTexture(image.texture, 0);
+        encoder->setFragmentBytes(params, sizeof(params), 0);
+        encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4));
+    }, &image, sizeof(image));
+    list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    return true;
+}
+#endif
 
 // MARK: - Metal Graphics Rendering API
 

@@ -208,8 +208,16 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
     void SetupFloatingFrame();
     void RenderDrawData(ImDrawData* drawData);
     bool MetalInit(SDL_Renderer* renderer);
+#ifdef __IOS__
+    bool AddCrtGameImage(ImDrawList* list, uintptr_t texture, ImVec2 position, ImVec2 size, int preset);
+#endif
 
   private:
+#ifdef __IOS__
+    MTL::RenderPipelineState* GetCrtPipeline();
+    MTL::RenderPipelineState* mCrtPipeline = nullptr;
+    bool mCrtPipelineAttempted = false;
+#endif
     bool NonUniformThreadGroupSupported();
     void SetupScreenFramebuffer(uint32_t width, uint32_t height);
     // Elements that only need to be setup once

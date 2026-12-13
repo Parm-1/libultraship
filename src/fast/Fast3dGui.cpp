@@ -584,6 +584,18 @@ void Fast3dGui::DrawGame() {
     uintptr_t fb = mWindow->GetGfxFrameBuffer();
     if (fb) {
         ImGui::SetCursorPos(pos);
+#ifdef __IOS__
+        int crt = mConsoleVariables->GetInteger("gEnhancements.Graphics.CrtFilter", 0);
+        if (crt > 0 && mWindow->GetWindowBackend() == WindowBackend::FAST3D_SDL_METAL &&
+            ImGui::GetWindowViewport() == ImGui::GetMainViewport()) {
+            auto* api = static_cast<GfxRenderingAPIMetal*>(mInterpreter.lock()->GetCurrentRenderingAPI());
+            if (api->AddCrtGameImage(ImGui::GetWindowDrawList(), fb, ImGui::GetCursorScreenPos(), size, crt)) {
+                ImGui::Dummy(size);
+                ImGui::End();
+                return;
+            }
+        }
+#endif
         ImGui::Image(reinterpret_cast<ImTextureID>(fb), size);
     }
 
