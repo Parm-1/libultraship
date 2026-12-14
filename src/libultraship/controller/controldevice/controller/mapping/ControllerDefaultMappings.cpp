@@ -77,17 +77,12 @@ void ControllerDefaultMappings::SetDefaultSDLButtonToButtonMappings(
         { BTN_L, { SDL_CONTROLLER_BUTTON_LEFTSHOULDER } },
         { BTN_START, { SDL_CONTROLLER_BUTTON_START } },
 #ifdef __IOS__
-        { BTN_CUP, { SDL_CONTROLLER_BUTTON_DPAD_UP } },
-        { BTN_CDOWN, { SDL_CONTROLLER_BUTTON_DPAD_DOWN } },
-        { BTN_CLEFT, { SDL_CONTROLLER_BUTTON_DPAD_LEFT } },
-        { BTN_CRIGHT, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT } },
         { BTN_R, { SDL_CONTROLLER_BUTTON_RIGHTSTICK } },
-#else
+#endif
         { BTN_DUP, { SDL_CONTROLLER_BUTTON_DPAD_UP } },
         { BTN_DDOWN, { SDL_CONTROLLER_BUTTON_DPAD_DOWN } },
         { BTN_DLEFT, { SDL_CONTROLLER_BUTTON_DPAD_LEFT } },
         { BTN_DRIGHT, { SDL_CONTROLLER_BUTTON_DPAD_RIGHT } },
-#endif
     });
 }
 
@@ -106,11 +101,11 @@ void ControllerDefaultMappings::SetDefaultSDLAxisDirectionToButtonMappings(
 #else
         { BTN_R, { { SDL_CONTROLLER_AXIS_TRIGGERRIGHT, 1 } } },
         { BTN_Z, { { SDL_CONTROLLER_AXIS_TRIGGERLEFT, 1 } } },
+#endif
         { BTN_CUP, { { SDL_CONTROLLER_AXIS_RIGHTY, -1 } } },
         { BTN_CDOWN, { { SDL_CONTROLLER_AXIS_RIGHTY, 1 } } },
         { BTN_CLEFT, { { SDL_CONTROLLER_AXIS_RIGHTX, -1 } } },
         { BTN_CRIGHT, { { SDL_CONTROLLER_AXIS_RIGHTX, 1 } } },
-#endif
     });
 }
 } // namespace LUS
