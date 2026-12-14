@@ -6,7 +6,9 @@ namespace Ship {
 SDLAudioPlayer::~SDLAudioPlayer() {
     SPDLOG_TRACE("destruct SDL audio player");
     DoClose();
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (mOwnsAudioSubsystem) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
 }
 
 void SDLAudioPlayer::DoClose() {
@@ -21,9 +23,12 @@ void SDLAudioPlayer::DoClose() {
 }
 
 bool SDLAudioPlayer::DoInit() {
-    if (SDL_Init(SDL_INIT_AUDIO) != 0) {
-        SPDLOG_ERROR("SDL init error: {}", SDL_GetError());
-        return false;
+    if (!mOwnsAudioSubsystem) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+            SPDLOG_ERROR("SDL init error: {}", SDL_GetError());
+            return false;
+        }
+        mOwnsAudioSubsystem = true;
     }
 
     // Always open with the correct number of output channels
@@ -49,12 +54,20 @@ bool SDLAudioPlayer::DoInit() {
     return true;
 }
 
+void SDLAudioPlayer::SuspendOutput() {
+    DoClose();
+}
+
+bool SDLAudioPlayer::ResumeOutput() {
+    return IsInitialized() && (mDevice != 0 || DoInit());
+}
+
 int SDLAudioPlayer::Buffered() {
-    return SDL_GetQueuedAudioSize(mDevice) / (sizeof(int16_t) * mNumChannels);
+    return mDevice == 0 ? 0 : SDL_GetQueuedAudioSize(mDevice) / (sizeof(int16_t) * mNumChannels);
 }
 
 void SDLAudioPlayer::DoPlay(const uint8_t* buf, size_t len) {
-    if (Buffered() < 6000) {
+    if (mDevice != 0 && Buffered() < 6000) {
         // Don't fill the audio buffer too much in case this happens
         SDL_QueueAudio(mDevice, buf, len);
     }
