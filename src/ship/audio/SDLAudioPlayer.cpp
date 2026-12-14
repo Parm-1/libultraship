@@ -23,6 +23,10 @@ void SDLAudioPlayer::DoClose() {
 }
 
 bool SDLAudioPlayer::DoInit() {
+    return mOutputSuspended || OpenOutput();
+}
+
+bool SDLAudioPlayer::OpenOutput() {
     if (!mOwnsAudioSubsystem) {
         if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
             SPDLOG_ERROR("SDL init error: {}", SDL_GetError());
@@ -55,11 +59,16 @@ bool SDLAudioPlayer::DoInit() {
 }
 
 void SDLAudioPlayer::SuspendOutput() {
+    mOutputSuspended = true;
     DoClose();
 }
 
 bool SDLAudioPlayer::ResumeOutput() {
-    return IsInitialized() && (mDevice != 0 || DoInit());
+    if (!IsInitialized() || (mDevice == 0 && !OpenOutput())) {
+        return false;
+    }
+    mOutputSuspended = false;
+    return true;
 }
 
 int SDLAudioPlayer::Buffered() {
