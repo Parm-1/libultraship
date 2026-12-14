@@ -308,7 +308,13 @@ bool GfxRenderingAPIMetal::AddCrtGameImage(ImDrawList* list, uintptr_t texture, 
             preset = preset == MetalCrt::EnhancedStrong ? MetalCrt::Strong : MetalCrt::Subtle;
         }
     }
-    if (!screen.mCommandEncoder || (!enhanced && !mCrt->classic.Prepare(mDevice, false))) {
+    if (!screen.mCommandEncoder) {
+        // The render pass could not restart. Leave the last frame on screen instead
+        // of presenting a cleared drawable. EndFrame still commits the queued work.
+        mCurrentDrawable = nullptr;
+        return false;
+    }
+    if (!enhanced && !mCrt->classic.Prepare(mDevice, false)) {
         return false;
     }
 

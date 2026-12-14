@@ -588,7 +588,7 @@ void Fast3dGui::DrawGame() {
     if (fb) {
         ImGui::SetCursorPos(pos);
 #ifdef __IOS__
-        const int crt = mConsoleVariables->GetInteger(MetalCrt::Filter, MetalCrt::Off);
+        const int crt = MetalCrt::GetPreset(*mConsoleVariables);
         if (crt > 0 && mWindow->GetWindowBackend() == WindowBackend::FAST3D_SDL_METAL &&
             ImGui::GetWindowViewport() == ImGui::GetMainViewport()) {
             auto* api = static_cast<GfxRenderingAPIMetal*>(mInterpreter.lock()->GetCurrentRenderingAPI());
