@@ -155,7 +155,7 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
   public:
     GfxRenderingAPIMetal(std::shared_ptr<Ship::ConsoleVariable> consoleVariable = nullptr,
                          std::shared_ptr<Ship::ResourceManager> resourceManager = nullptr);
-    ~GfxRenderingAPIMetal() override = default;
+    ~GfxRenderingAPIMetal() override;
     const char* GetName() override;
     int GetMaxTextureSize() override;
     GfxClipParameters GetClipParameters() override;
@@ -214,9 +214,8 @@ class GfxRenderingAPIMetal final : public GfxRenderingAPI {
 
   private:
 #ifdef __IOS__
-    MTL::RenderPipelineState* GetCrtPipeline();
-    MTL::RenderPipelineState* mCrtPipeline = nullptr;
-    bool mCrtPipelineAttempted = false;
+    struct CrtState;
+    std::unique_ptr<CrtState> mCrt;
 #endif
     bool NonUniformThreadGroupSupported();
     void SetupScreenFramebuffer(uint32_t width, uint32_t height);

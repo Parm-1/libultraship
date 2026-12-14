@@ -34,6 +34,10 @@
 #include <spdlog/fmt/fmt.h>
 
 #include "fast/backends/gfx_metal_shader.h"
+#ifdef __IOS__
+#include "fast/MetalCrt.h"
+#include "gfx_metal_crt.h"
+#endif
 
 #include "libultraship/libultra/abi.h"
 #include "ship/config/ConsoleVariable.h"
@@ -125,81 +129,208 @@ void GfxRenderingAPIMetal::RenderDrawData(ImDrawData* drawData) {
     MTL::Texture* screen_texture = mTextures[framebuffer.mTextureId].texture;
     int fb_width = (int)(drawData->DisplaySize.x * drawData->FramebufferScale.x);
     int fb_height = (int)(drawData->DisplaySize.y * drawData->FramebufferScale.y);
-    if (screen_texture->width() != fb_width || screen_texture->height() != fb_height)
+    if (!framebuffer.mCommandEncoder || !screen_texture || screen_texture->width() != fb_width ||
+        screen_texture->height() != fb_height)
         return;
 
     ImGui_ImplMetal_RenderDrawData(drawData, framebuffer.mCommandBuffer, framebuffer.mCommandEncoder);
 }
 
 #ifdef __IOS__
-MTL::RenderPipelineState* GfxRenderingAPIMetal::GetCrtPipeline() {
-    if (mCrtPipelineAttempted) {
-        return mCrtPipeline;
+namespace MetalCrt {
+struct Params {
+    // The classic shader consumes only the first float4.
+    float curvature, beam, lines, inverseWidth;
+    float bloom, halation, mask, deconvergence, color;
+};
+
+static Params GetParams(Ship::ConsoleVariable& settings, int preset, float width, float height) {
+    const bool strong = preset == Strong || preset == EnhancedStrong;
+    Params result{};
+    result.curvature = strong ? 0.065f : 0.023f;
+    result.beam = strong ? 0.30f : 0.11f;
+    result.lines = std::min(240.0f, height / 4.0f);
+    if (IsEnhanced(preset)) {
+        const auto amount = [&](const char* key) {
+            return std::clamp(settings.GetFloat(key, 1.0f), 0.0f, 1.5f);
+        };
+        result.inverseWidth = 1.0f / width;
+        result.curvature *= amount(Curvature);
+        result.beam *= amount(Beam);
+        result.bloom = (strong ? 0.070f : 0.031f) * amount(Bloom);
+        result.halation = (strong ? 0.018f : 0.0075f) * amount(Halation);
+        result.mask = (strong ? 0.090f : 0.040f) * amount(Mask);
+        result.deconvergence = (strong ? 0.62f : 0.28f) * amount(Deconvergence);
+        result.color = (strong ? 0.95f : 0.52f) * amount(Color);
     }
-    mCrtPipelineAttempted = true;
-    const char* shader = R"(
-#include <metal_stdlib>
-using namespace metal;
-struct Output { float4 position [[position]]; float2 uv; };
-vertex Output crtVertex(uint index [[vertex_id]]) {
-    float2 uv = float2(float(index & 1u), float(index >> 1u));
-    return {float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0), uv};
-}
-fragment float4 crtFragment(Output in [[stage_in]],
-                            texture2d<float> image [[texture(0)]],
-                            constant float4& params [[buffer(0)]]) {
-    constexpr sampler sampleImage(coord::normalized, address::clamp_to_edge, filter::linear);
-    float2 p = in.uv * 2.0 - 1.0;
-    float2 curved = p * (1.0 + params.x * p.yx * p.yx);
-    float mask = 1.0 - smoothstep(0.994, 1.0, max(abs(curved.x), abs(curved.y)));
-    float2 uv = curved * 0.5 + 0.5;
-    float phase = uv.y * params.z * 6.2831853;
-    float scanline = 1.0 - params.y * (0.5 + 0.5 * cos(phase));
-    return float4(image.sample(sampleImage, uv).rgb * (mask * scanline), 1.0);
-}
-)";
-    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
-    NS::Error* error = nullptr;
-    auto* library = mDevice->newLibrary(NS::String::string(shader, NS::UTF8StringEncoding), nullptr, &error);
-    if (library) {
-        auto* vertex = library->newFunction(NS::String::string("crtVertex", NS::UTF8StringEncoding));
-        auto* fragment = library->newFunction(NS::String::string("crtFragment", NS::UTF8StringEncoding));
-        if (vertex && fragment) {
-            auto* descriptor = MTL::RenderPipelineDescriptor::alloc()->init();
-            descriptor->setVertexFunction(vertex);
-            descriptor->setFragmentFunction(fragment);
-            descriptor->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
-            descriptor->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
-            mCrtPipeline = mDevice->newRenderPipelineState(descriptor, &error);
-            descriptor->release();
-        }
-        if (vertex) vertex->release();
-        if (fragment) fragment->release();
-        library->release();
-    }
-    if (!mCrtPipeline) {
-        SPDLOG_WARN("CRT filter unavailable: {}", error ? error->localizedDescription()->cString(NS::UTF8StringEncoding) : "missing shader function");
-    }
-    pool->release();
-    return mCrtPipeline;
+    return result;
 }
 
+struct Pipeline {
+    NS::SharedPtr<MTL::RenderPipelineState> render;
+    NS::SharedPtr<MTL::ComputePipelineState> extract;
+    NS::SharedPtr<MTL::ComputePipelineState> blur;
+    bool attempted = false;
+
+    bool Prepare(MTL::Device* device, bool enhanced) {
+        if (attempted) {
+            return render && (!enhanced || (extract && blur));
+        }
+        attempted = true;
+        std::string source = VertexShader;
+        source += enhanced ? EnhancedShader : ClassicShader;
+        NS::Error* error = nullptr;
+        const auto library = NS::TransferPtr(
+            device->newLibrary(NS::String::string(source.c_str(), NS::UTF8StringEncoding), nullptr, &error));
+        if (library) {
+            const auto function = [&](const char* name) {
+                return NS::TransferPtr(library->newFunction(NS::String::string(name, NS::UTF8StringEncoding)));
+            };
+            const auto vertex = function("crtVertex");
+            const auto fragment = function(enhanced ? "crtEnhanced" : "crtFragment");
+            if (vertex && fragment) {
+                auto descriptor = NS::TransferPtr(MTL::RenderPipelineDescriptor::alloc()->init());
+                descriptor->setVertexFunction(vertex.get());
+                descriptor->setFragmentFunction(fragment.get());
+                descriptor->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatBGRA8Unorm);
+                descriptor->setDepthAttachmentPixelFormat(MTL::PixelFormatDepth32Float);
+                render = NS::TransferPtr(device->newRenderPipelineState(descriptor.get(), &error));
+            }
+            if (enhanced && render) {
+                const auto extractFunction = function("crtExtract");
+                const auto blurFunction = function("crtBlur");
+                if (extractFunction && blurFunction) {
+                    extract = NS::TransferPtr(device->newComputePipelineState(extractFunction.get(), &error));
+                    if (extract) {
+                        blur = NS::TransferPtr(device->newComputePipelineState(blurFunction.get(), &error));
+                    }
+                }
+            }
+        }
+        if (!render || (enhanced && (!extract || !blur))) {
+            SPDLOG_WARN("{} CRT pipeline unavailable: {}", enhanced ? "Enhanced" : "Classic",
+                        error ? error->localizedDescription()->cString(NS::UTF8StringEncoding) : "missing function");
+            return false;
+        }
+        return true;
+    }
+};
+} // namespace MetalCrt
+
+struct GfxRenderingAPIMetal::CrtState {
+    MetalCrt::Pipeline classic;
+    MetalCrt::Pipeline enhanced;
+    NS::SharedPtr<MTL::Texture> glow;
+    NS::SharedPtr<MTL::Texture> scratch;
+
+    bool Resize(MTL::Device* device, NS::UInteger width, NS::UInteger height) {
+        if (glow && glow->width() == width && glow->height() == height) {
+            return true;
+        }
+        auto* desc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA16Float, width, height, false);
+        desc->setStorageMode(MTL::StorageModePrivate);
+        desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+        auto nextGlow = NS::TransferPtr(device->newTexture(desc));
+        auto nextScratch = NS::TransferPtr(device->newTexture(desc));
+        if (!nextGlow || !nextScratch) {
+            return false;
+        }
+        glow = std::move(nextGlow);
+        scratch = std::move(nextScratch);
+        return true;
+    }
+
+    bool PrepareGlow(FramebufferMetal& screen, MTL::Texture* game) {
+        // Game, MSAA resolve and post-processing buffers enqueue before the screen.
+        // Run the dependent dispatches on its serial encoder before ImGui draws.
+        screen.mCommandEncoder->endEncoding();
+        auto* compute = screen.mCommandBuffer->computeCommandEncoder();
+        if (compute) {
+            const auto width = glow->width();
+            const auto height = glow->height();
+            const MTL::Size groups((width + 7) / 8, (height + 7) / 8, 1);
+            const MTL::Size threads(8, 8, 1);
+            compute->setComputePipelineState(enhanced.extract.get());
+            compute->setTexture(game, 0);
+            compute->setTexture(glow.get(), 1);
+            compute->dispatchThreadgroups(groups, threads);
+
+            compute->setComputePipelineState(enhanced.blur.get());
+            const float horizontal[] = { 1.0f / width, 0.0f };
+            compute->setBytes(horizontal, sizeof(horizontal), 0);
+            compute->setTexture(glow.get(), 0);
+            compute->setTexture(scratch.get(), 1);
+            compute->dispatchThreadgroups(groups, threads);
+            const float vertical[] = { 0.0f, 1.0f / height };
+            compute->setBytes(vertical, sizeof(vertical), 0);
+            compute->setTexture(scratch.get(), 0);
+            compute->setTexture(glow.get(), 1);
+            compute->dispatchThreadgroups(groups, threads);
+            compute->endEncoding();
+        }
+        // SetupScreenFramebuffer retains both attachments with Load/Store actions.
+        screen.mCommandEncoder = screen.mCommandBuffer->renderCommandEncoder(screen.mRenderPassDescriptor);
+        screen.mHasEndedEncoding = screen.mCommandEncoder == nullptr;
+        if (screen.mCommandEncoder) {
+            screen.mCommandEncoder->setDepthClipMode(MTL::DepthClipModeClamp);
+        }
+        return compute && screen.mCommandEncoder;
+    }
+};
+#endif
+
+GfxRenderingAPIMetal::~GfxRenderingAPIMetal() = default;
+
+#ifdef __IOS__
 bool GfxRenderingAPIMetal::AddCrtGameImage(ImDrawList* list, uintptr_t texture, ImVec2 position, ImVec2 size,
-                                           int preset) {
-    if (size.x <= 0 || size.y <= 0 || !GetCrtPipeline()) {
+                                            int preset) {
+    auto& screen = mFramebuffers[0];
+    const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
+    const float width = size.x * scale.x;
+    const float height = size.y * scale.y;
+    if (width < 1 || height < 1 || !mCurrentDrawable || !screen.mCommandBuffer || !screen.mCommandEncoder ||
+        screen.mHasEndedEncoding || !mConsoleVariable) {
         return false;
     }
+
+    if (!mCrt) {
+        mCrt = std::make_unique<CrtState>();
+    }
+    auto* game = reinterpret_cast<MTL::Texture*>(texture);
+    bool enhanced = MetalCrt::IsEnhanced(preset);
+    if (enhanced) {
+        // Quarter-resolution buffers, capped for oversize integer-scaled viewports.
+        const auto glowWidth = static_cast<NS::UInteger>(std::clamp(std::ceil(width / 4.0f), 1.0f, 1024.0f));
+        const auto glowHeight = static_cast<NS::UInteger>(std::clamp(std::ceil(height / 4.0f), 1.0f, 1024.0f));
+        enhanced = mCrt->enhanced.Prepare(mDevice, true) && mCrt->Resize(mDevice, glowWidth, glowHeight) &&
+                   mCrt->PrepareGlow(screen, game);
+        if (!enhanced) {
+            preset = preset == MetalCrt::EnhancedStrong ? MetalCrt::Strong : MetalCrt::Subtle;
+        }
+    }
+    if (!screen.mCommandEncoder || (!enhanced && !mCrt->classic.Prepare(mDevice, false))) {
+        return false;
+    }
+
     struct Image {
-        GfxRenderingAPIMetal* api;
+        MTL::RenderCommandEncoder* encoder;
+        MTL::RenderPipelineState* pipeline;
         MTL::Texture* texture;
+        MTL::Texture* glow;
         ImVec2 position;
         ImVec2 size;
-        bool strong;
+        MetalCrt::Params params;
     };
     // Supply normal ImGui geometry even when this is the only visible window.
     // The Metal ImGui backend allocates its vertex and index buffers before callbacks.
     list->AddRectFilled(position, ImVec2(position.x + size.x, position.y + size.y), IM_COL32_BLACK);
-    Image image{ this, reinterpret_cast<MTL::Texture*>(texture), position, size, preset >= 2 };
+    Image image{ screen.mCommandEncoder,
+                 enhanced ? mCrt->enhanced.render.get() : mCrt->classic.render.get(),
+                 game,
+                 enhanced ? mCrt->glow.get() : nullptr,
+                 position,
+                 size,
+                 MetalCrt::GetParams(*mConsoleVariable, preset, width, height) };
     list->AddCallback([](const ImDrawList*, const ImDrawCmd* cmd) {
         Image image;
         std::memcpy(&image, cmd->UserCallbackData, sizeof(image));
@@ -216,15 +347,16 @@ bool GfxRenderingAPIMetal::AddCrtGameImage(ImDrawList* list, uintptr_t texture, 
         if (right <= left || bottom <= top) {
             return;
         }
-        auto* encoder = image.api->mFramebuffers[0].mCommandEncoder;
-        const float params[] = { image.strong ? 0.065f : 0.023f, image.strong ? 0.30f : 0.11f,
-                                 std::min(240.0f, image.size.y * scale.y / 4.0f), 0.0f };
-        encoder->setRenderPipelineState(image.api->mCrtPipeline);
+        auto* encoder = image.encoder;
+        encoder->setRenderPipelineState(image.pipeline);
         encoder->setViewport({ (image.position.x - origin.x) * scale.x, (image.position.y - origin.y) * scale.y,
                                image.size.x * scale.x, image.size.y * scale.y, 0.0, 1.0 });
         encoder->setScissorRect({ left, top, right - left, bottom - top });
         encoder->setFragmentTexture(image.texture, 0);
-        encoder->setFragmentBytes(params, sizeof(params), 0);
+        if (image.glow) {
+            encoder->setFragmentTexture(image.glow, 1);
+        }
+        encoder->setFragmentBytes(&image.params, sizeof(image.params), 0);
         encoder->drawPrimitives(MTL::PrimitiveTypeTriangleStrip, NS::UInteger(0), NS::UInteger(4));
     }, &image, sizeof(image));
     list->AddCallback(ImDrawCallback_ResetRenderState, nullptr);

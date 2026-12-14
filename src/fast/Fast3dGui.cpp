@@ -9,6 +9,9 @@
 #include "ship/config/Config.h"
 #include "ship/resource/ResourceManager.h"
 #include "fast/backends/gfx_metal.h"
+#ifdef __IOS__
+#include "fast/MetalCrt.h"
+#endif
 #ifdef ENABLE_VULKAN
 #include "fast/backends/gfx_vulkan.h"
 #endif
@@ -585,7 +588,7 @@ void Fast3dGui::DrawGame() {
     if (fb) {
         ImGui::SetCursorPos(pos);
 #ifdef __IOS__
-        int crt = mConsoleVariables->GetInteger("gEnhancements.Graphics.CrtFilter", 0);
+        const int crt = mConsoleVariables->GetInteger(MetalCrt::Filter, MetalCrt::Off);
         if (crt > 0 && mWindow->GetWindowBackend() == WindowBackend::FAST3D_SDL_METAL &&
             ImGui::GetWindowViewport() == ImGui::GetMainViewport()) {
             auto* api = static_cast<GfxRenderingAPIMetal*>(mInterpreter.lock()->GetCurrentRenderingAPI());
